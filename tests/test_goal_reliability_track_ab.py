@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from uuid import UUID
 
 import pytest
 from goal_helpers import (
     contract,
     lead,
+    new_run,
     put,
     raw,
 )
@@ -201,7 +203,7 @@ async def test_track_a_reuses_prior_run_and_worker_evidence(client, auth, make_d
         db.add_all([ev1, ev2])
         await db.commit()
 
-    c = contract("검증 작업", reqs=[{"id": "R1", "text": "단위 테스트", "status": "done",
+    c = contract("검증 작업", reqs=[{"id": "R1", "text": "pytest tests/test_unit.py 실행", "status": "done",
                                     "evidence": "pytest tests/test_unit.py: 10 passed"}])
     # 이전 Run 의 관측을 찾아내어 422 모순 없이 완료 통과
     res = await put(client, h, {**c, "status": "complete", "next_action": ""})
@@ -212,14 +214,85 @@ async def test_track_a_reuses_prior_run_and_worker_evidence(client, auth, make_d
     assert audit["refs"][0]["kind"] == "observed_test"
 
 
-async def test_track_a_analysis_task_without_code_changes_passes(client, auth, make_dir):
+@pytest.mark.parametrize("evidence", [
+    "pytest -q tests/isolated_check.py: 7 passed",
+    "검증 결과 기록: 명령과 종료 상태를 확인했습니다",
+    "pytest tests/isolated_check.py 미실행, 외부 확인 보고서에 기록",
+])
+async def test_actual_test_requirement_rejects_unobserved_completion(client, auth, make_dir, evidence):
+    sess, h = await lead(client, auth, make_dir)
+    req = {"id": "R1", "text": "실제 pytest 실행 후 회귀 검증"}
+    active = contract("검증", reqs=[req])
+    assert (await put(client, h, active)).status_code == 200
+    done = {**req, "status": "done", "evidence": evidence}
+    rejected = await put(client, h, {**active, "status": "complete", "requirements": [done]})
+    assert rejected.status_code == 422 and "test_evidence_required" in rejected.text
+    stored = await raw(UUID(sess["id"]))
+    assert stored["state"]["status"] == "active"
+    assert stored["state"]["requirements"][0]["status"] == "pending"
+
+
+@pytest.mark.parametrize(("cmd", "output"), [
+    ("pytest tests/test_other.py", "7 passed in 0.5s"),
+    ("pytest --collect-only tests/test_required.py", "7 tests collected"),
+])
+async def test_unrelated_or_collection_only_commands_cannot_satisfy_test_target(client, auth, make_dir, cmd, output):
+    sess, h = await lead(client, auth, make_dir)
+    await new_run(UUID(sess["id"]), status=RunStatus.succeeded, events=[
+        ("tool.call", {"name": "shell", "input": {"command": cmd}, "call_id": "test"}),
+        ("tool.result", {"call_id": "test", "output": output, "exit_code": 0}),
+    ])
+    req = {"id": "R1", "text": "pytest tests/test_required.py 실행", "status": "done",
+           "evidence": "pytest 통과, 회귀 테스트 결과 확인"}
+    rejected = await put(client, h, contract("검증", reqs=[req], status="complete"))
+    assert rejected.status_code == 422 and "test_evidence_required" in rejected.text
+
+
+async def test_required_swift_command_does_not_use_a_pytest_result(client, auth, make_dir):
+    sess, h = await lead(client, auth, make_dir)
+    await new_run(UUID(sess["id"]), status=RunStatus.succeeded, events=[
+        ("tool.call", {"name": "shell", "input": {"command": "pytest -q"}, "call_id": "test"}),
+        ("tool.result", {"call_id": "test", "output": "7 passed in 0.5s", "exit_code": 0}),
+    ])
+    req = {"id": "R1", "text": "swift test 실제 실행", "status": "done", "evidence": "swift test 7 passed"}
+    rejected = await put(client, h, contract("검증", reqs=[req], status="complete"))
+    assert rejected.status_code == 422 and "test_evidence_required" in rejected.text
+
+
+@pytest.mark.parametrize(("job", "want"), [("success", 200), ("skipped", 422), ("failure", 422)])
+async def test_ci_requirement_uses_observed_ci_test_step(client, auth, make_dir, job, want):
+    sess, h = await lead(client, auth, make_dir)
+    ci_run = {"databaseId": 4321, "status": "completed", "conclusion": "success", "jobs": [
+        {"name": "checks", "conclusion": "success", "steps": [
+            {"name": "Run tests", "conclusion": job}, {"name": "Build", "conclusion": "success"},
+        ]},
+    ]}
+    await new_run(UUID(sess["id"]), status=RunStatus.succeeded, events=[
+        ("tool.call", {"name": "shell", "input": {
+            "command": "gh run view 4321 --json databaseId,status,conclusion,jobs",
+        }, "call_id": "ci"}),
+        ("tool.result", {"call_id": "ci", "output": json.dumps(ci_run), "exit_code": 0}),
+    ])
+    req = {"id": "R1", "text": "GitHub Actions에서 테스트 실행 결과 확인", "status": "done",
+           "evidence": "GitHub Actions run 4321 테스트 통과"}
+    if want == 200:
+        wrong = {**req, "evidence": "GitHub Actions run 5432 테스트 통과"}
+        assert (await put(client, h, contract("CI 검증", reqs=[wrong], status="complete"))).status_code == 422
+    result = await put(client, h, contract("CI 검증", reqs=[req], status="complete"))
+    assert result.status_code == want, result.text
+    if want == 200:
+        assert (await raw(UUID(sess["id"])))["evidence_audit"]["R1"]["refs"][0]["target"] == "github_ci:4321"
+
+
+@pytest.mark.parametrize("instruction", ["사례 조사", "pytest 실행 방법만 설명한다"])
+async def test_track_a_analysis_task_without_code_changes_passes(client, auth, make_dir, instruction):
     """A-3: 코드 변경 없는 분석·조사 작업은 파일 수정 없이도 완료 통과."""
     sess, h = await lead(client, auth, make_dir)
     sid = UUID(sess["id"])
     # 조사 증거: 조회 자료와 원인 분석 명시
     evidence_text = ("docs/review/goal-reliability-operational-cases.md 조사 결과 확인: "
                      "원인은 백그라운드 테스트 대기 중 cancelled 발생이었음")
-    c = contract("원인 분석", reqs=[{"id": "R1", "text": "사례 조사", "status": "done",
+    c = contract("원인 분석", reqs=[{"id": "R1", "text": instruction, "status": "done",
                                     "evidence": evidence_text}])
     res = await put(client, h, {**c, "status": "complete", "next_action": ""})
     assert res.status_code == 200, res.text

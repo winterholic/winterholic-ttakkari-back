@@ -180,7 +180,12 @@ async def test_p1_2_paraphrased_complete_warns_once_then_passes_with_confirmatio
 
 async def test_p1_2_faithful_contract_completes_without_confirmation(client, auth, make_dir):
     sess, h = await lead(client, auth, make_dir)
-    await request(UUID(sess["id"]), COMPLEX)
+    sid = UUID(sess["id"])
+    await request(sid, COMPLEX)
+    await new_run(sid, status=RunStatus.succeeded, events=[
+        ("tool.call", {"name": "shell", "input": {"command": "pytest -q"}, "call_id": "test"}),
+        ("tool.result", {"call_id": "test", "output": "58 passed in 0.5s", "exit_code": 0}),
+    ])
     cur = await get(client, h)
     done = [{**r, "status": "done", "evidence": "pytest -q: 58 passed"} for r in cur["state"]["requirements"]]
     r = await put(client, h, {**cur["state"], "requirements": done, "status": "complete", "next_action": ""})

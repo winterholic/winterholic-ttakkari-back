@@ -426,22 +426,31 @@ async def _audit_evidence(db: AsyncSession, sess: ChatSession, requirements: lis
         if r["status"] != "done":
             continue
         eh = observed._h(r["evidence"], 10)
-        if previous.get(r["id"], {}).get("eh") == eh and previous[r["id"]].get("level") != "contradicted":
+        prior = previous.get(r["id"], {})
+        requires_test = observed.requires_test_execution(r["text"])
+        if (prior.get("eh") == eh and prior.get("level") != "contradicted"
+                and (not requires_test or prior.get("required_test_verified"))):
             continue
-        todo.append((r, eh))
+        todo.append((r, eh, requires_test))
     audit = {k: v for k, v in previous.items() if k in {r["id"] for r in requirements}}
     problems: list[str] = []
     if not todo:
         return audit, problems
     pool_obs, roots = await observed.pool_observations(db, sess)
     pool = observed.merge_pool(pool_obs)
-    for r, eh in todo:
-        res = await observed.check_claims(r["evidence"], pool, roots)
+    for r, eh, requires_test in todo:
+        res = await observed.check_claims(
+            r["evidence"], pool, roots, test_requirement=r["text"] if requires_test else None)
         level = observed.evidence_level(res)
         refs = res["verified"][:5] or [{"kind": "unverified" if res["unverified"] else "self_claim"}]
         audit[r["id"]] = {"level": level, "eh": eh, "refs": refs, "unverified": res["unverified"][:3],
                           "contradictions": res["contradictions"][:3], "at": utcnow().isoformat()}
         problems += [f"{r['id']}: [{c['code']}] {c['detail']}" for c in res["contradictions"]]
+        if requires_test:
+            verified_test = any(ref["kind"] == "observed_test" for ref in res["verified"])
+            audit[r["id"]]["required_test_verified"] = verified_test
+            if not verified_test:
+                problems.insert(0, f"{r['id']}: [test_evidence_required] 필수 테스트의 관측된 실행 결과가 없다")
     return audit, problems
 
 
@@ -645,8 +654,11 @@ async def checkpoint(db: AsyncSession, sess: ChatSession, body: WorkIn) -> dict:
                    target_id=sess.id, detail={"problems": problems[:8], "count": len(problems)})
             await db.commit()
             log.warning("work.evidence_rejected session=%s problems=%d", sess.id, len(problems))
-            raise HTTPException(422, "completion evidence contradicts observed run events: " + "; ".join(problems[:6])
-                                + ". Fix the evidence (run the missing check or report what actually happened) and checkpoint again")
+            heading = ("completion evidence is missing required observations"
+                       if any("[test_evidence_required]" in p for p in problems)
+                       else "completion evidence contradicts observed run events")
+            raise HTTPException(422, heading + ": " + "; ".join(problems[:6])
+                                + ". Record matching test results or leave the requirement unfinished.")
     if value.get("pms_project_id"):
         from ttakkari.api.pms import _project
         from ttakkari.pms import service as pms

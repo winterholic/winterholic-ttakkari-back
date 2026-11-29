@@ -213,6 +213,8 @@ payload 는 `{title, body, url, tag}`:
 - `additional_request_count`: 계약 뒤에 들어와 기획이 합쳐야 하는 사용자 요청 개수(본문은 노출하지 않는다).
 - 요약 계산이 실패해도 세션 조회는 성공하고 `goal_summary` 만 `null` 이다.
 
+목표 완료 체크포인트에서 필수 시험 실행이 적힌 항목은 대응하는 성공 결과가 관측되어야 한다. 이전 Run·하위 작업자의 일치하는 결과를 재사용할 수 있다. 대상을 명시한 경우 다른 시험에 통과했다는 근거는 해당 항목의 완료를 입증하지 않는다. GitHub Actions 검증은 근거에 명시한 Run ID가 `gh run view ID --json databaseId,status,conclusion,jobs`의 완료된 성공 결과와 일치하고 시험 단계가 성공한 경우에 인정한다. 근거가 없으면 체크포인트는 `422`를 반환하며 기존 계약과 남은 항목을 보존한다.
+
 ## 접수 → 기획 → 작업(ADR 0013)
 
 - 접수(`kind=desk`) 세션에 `POST /api/sessions/{id}/runs` 하면 대기열 없이 바로 돈다. 결과는 같은 Run 의 `result_text`·`message` 이벤트.

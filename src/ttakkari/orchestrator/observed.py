@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -55,7 +56,11 @@ _META_TOOLS = frozenset({"todowrite", "todo_write", "update_plan", "exitplanmode
 COMMIT_RE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:commit|push|merge|cherry-pick)\b")
 _PUSH_RE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?push\b")
 TEST_CMD_RE = re.compile(
-    r"pytest|npm (?:run )?test|swift test|cargo test|go test|vitest|jest|unittest|\bmake test|ruff check", re.IGNORECASE)
+    r"\b(?:pytest|(?:npm|pnpm) (?:run )?test|swift test|cargo test|go test|vitest|jest|unittest|make test|ruff check)\b",
+    re.IGNORECASE)
+_TEST_NON_EXEC_FLAGS_RE = re.compile(r"(?:^|\s)(?:--collect-only|--collectonly|--co|--listTests|--dry-run|--help|--version)(?:\s|$)")
+_CI_VIEW_RE = re.compile(r"gh\s+run\s+view\s+(\d+)(?:\s+(?:--repo|-R)\s+[\w.-]+/[\w.-]+)?\s+--json\s+[\w,]+")
+_CI_TEST_STEP_RE = re.compile(r"^(?:(?:run|execute) (?:[\w.-]+ ){0,2})?(?:tests?|unit tests|integration tests|pytest|vitest|jest)$", re.IGNORECASE)
 SHELL_WRITE_RE = re.compile(
     r"(?:^|[\s;&|])(?:sed -i|tee |mv |cp |rm |mkdir |touch |git add|npm install|uv add|pip install)|>>?\s*\S")
 _DEPLOY_CMD_RE = re.compile(
@@ -139,7 +144,8 @@ def _test_segment(cmd: str) -> re.Match[str] | None:
 
 
 def is_test_cmd(cmd: str) -> bool:
-    return _test_segment(cmd) is not None
+    segment = _test_segment(cmd)
+    return bool(segment and not _TEST_NON_EXEC_FLAGS_RE.search(segment.string))
 
 
 def test_target(cmd: str) -> str:
@@ -187,6 +193,34 @@ def parse_test_output(output: str, ok: bool, code: Any = None) -> dict[str, Any]
         fail_sig = _h(",".join(ids), 10) if ids else _sig(" ".join(lines[-3:]))
     return {"outcome": outcome, "passed": passed[-1] if passed else None, "failed": failed[-1] if failed else None,
             "sig": fail_sig, "line": line}
+
+
+def _ci_test_receipt(cmd: str, output: str) -> dict[str, Any] | None:
+    match = _CI_VIEW_RE.fullmatch(cmd.strip())
+    if not match:
+        return None
+    try:
+        receipt = json.loads(output)
+    except ValueError:
+        return None
+    if not isinstance(receipt, dict) or str(receipt.get("databaseId")) != match[1]:
+        return None
+    jobs = receipt.get("jobs")
+    if receipt.get("status") != "completed" or not isinstance(jobs, list):
+        return None
+    test_steps = []
+    for job in jobs:
+        if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+            continue
+        for step in job["steps"]:
+            if isinstance(step, dict) and _CI_TEST_STEP_RE.fullmatch(str(step.get("name", "")).strip()):
+                test_steps.append((job.get("conclusion"), step.get("conclusion")))
+    if not test_steps:
+        return None
+    passed = receipt.get("conclusion") == "success" and all(job == step == "success" for job, step in test_steps)
+    outcome = "passed" if passed else "failed"
+    return {"target": f"github_ci:{match[1]}", "outcome": outcome, "passed": None,
+            "line": f"GitHub Actions run {match[1]}: test steps {outcome}"}
 
 
 def patch_signatures(patch_text: str) -> dict[str, tuple[str, str]]:
@@ -367,6 +401,8 @@ class Observer:
             if parsed["outcome"] == "failed":
                 self.failed["test"] += 1
             self.tests.append({**base, "target": test_target(cmd), **parsed})
+        if ok and cmd.lstrip().startswith("gh ") and (ci_test := _ci_test_receipt(cmd, output)):
+            self.tests.append({**base, **ci_test})
         check = bool(_DEPLOY_CHECK_RE.search(cmd))
         if check or _DEPLOY_CMD_RE.search(cmd):
             special = True
@@ -550,7 +586,8 @@ _FAIL_REPORT_RE = re.compile(
     r"(?<![\d.])[1-9]\d*\s*(?:failed|failures?|errors?)\b|(?:실패|오류|에러)\s*[1-9]\d*|[1-9]\d*\s*(?:건|개)\s*(?:실패|오류)",
     re.IGNORECASE)
 _PASS_COUNT_RE = re.compile(r"(\d+)\s*(?:passed|건\s*통과|개\s*통과|통과)", re.IGNORECASE)
-_TEST_FAMILIES = (("ruff_check", re.compile(r"ruff|린트|\blint\b", re.IGNORECASE)),
+_TEST_FAMILIES = (("github_ci", re.compile(r"GitHub Actions|/actions/runs/", re.IGNORECASE)),
+                  ("ruff_check", re.compile(r"ruff|린트|\blint\b", re.IGNORECASE)),
                   ("pytest", re.compile(r"pytest", re.IGNORECASE)),
                   ("vitest", re.compile(r"vitest", re.IGNORECASE)), ("jest", re.compile(r"\bjest\b", re.IGNORECASE)))
 _TEST_CLAIM_RE = re.compile(
@@ -574,6 +611,14 @@ _DEPLOY_CLAIM_RE = re.compile(
 _NOT_DEPLOYED_RE = re.compile(r"예약|예정|진행\s*중|대기|scheduled|pending|queued|in progress", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://\S+")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?。])\s+|\n")
+_TEST_ACTIVITY_RE = re.compile(
+    r"(?:테스트|시험|회귀 검사|pytest|vitest|jest|unittest|\btests?\b)[^\n]{0,100}(?:실행|수행|돌[려린]|통과|\bpass(?:es|ed)?\b)|"
+    r"(?:\brun(?:ning)?\b|\bexecute\b|실제|필수)[^\n]{0,45}(?:테스트|시험|pytest|vitest|jest|unittest|\btests?\b)",
+    re.IGNORECASE,
+)
+_TEST_EXPLANATION_RE = re.compile(r"(?:실행|수행)\s*(?:방법|명령|절차)\s*(?:만\s*)?(?:설명|안내|정리)|"
+                                  r"\b(?:explain|describe)\s+how\s+to\s+(?:run|execute)\b", re.IGNORECASE)
+_CI_RUN_REF_RE = re.compile(r"GitHub Actions(?:\s+run)?\s+#?(\d+)|/actions/runs/(\d+)", re.IGNORECASE)
 
 
 def sentences(text: str) -> list[str]:
@@ -596,6 +641,29 @@ def _test_family(sent: str) -> str | None:
         if rx.search(sent):
             return prefix
     return None
+
+
+def requires_test_execution(requirement: str) -> bool:
+    return bool(_TEST_ACTIVITY_RE.search(requirement) and not _TEST_EXPLANATION_RE.search(requirement))
+
+
+def _scoped_tests(tests: list[dict[str, Any]], claim: str, requirement: str) -> list[dict[str, Any]]:
+    family = None
+    paths = set()
+    for text in (requirement, claim):
+        runner = TEST_CMD_RE.search(text)
+        if family is None:
+            family = _test_family(text) or (runner[0].lower().replace(" ", "_") if runner else None)
+        if runner:
+            paths.update(norm_path(p) for p in _PATH_RE.findall(text[runner.end():]))
+    if family == "github_ci":
+        ids = {a or b for a, b in _CI_RUN_REF_RE.findall(claim)}
+        return [t for t in tests if t["target"].removeprefix("github_ci:") in ids
+                and t["target"].startswith("github_ci:")]
+    return [t for t in tests if not t["target"].startswith("github_ci:")
+            and (not family or t["target"].startswith(f"{family}:"))
+            and (t["outcome"] != "passed" or (t.get("line") and t.get("passed") != 0))
+            and paths.issubset(norm_path(p) for p in _PATH_RE.findall(t["target"].partition(":")[2]))]
 
 
 async def _git(root: Path, *args: str) -> tuple[int, str]:
@@ -644,7 +712,8 @@ def _sha_observed(sha: str, shas: set[str]) -> bool:
     return any(s.startswith(sha) or sha.startswith(s) for s in shas if min(len(s), len(sha)) >= 7)
 
 
-async def check_claims(text: str, pool: dict[str, Any], roots: list[Path]) -> dict[str, Any]:
+async def check_claims(text: str, pool: dict[str, Any], roots: list[Path], *,
+                       test_requirement: str | None = None) -> dict[str, Any]:
     """완료 문장의 주장을 서버 관측과 맞춘다. contradictions 만 거부 사유다. 관측이 없거나 환경상 못 맞추면 unverified.
 
     - 커밋 SHA: 풀의 git 출력에 있거나 저장소에 실제로 있어야 한다. 저장소가 없어 못 보면 미확인.
@@ -659,8 +728,6 @@ async def check_claims(text: str, pool: dict[str, Any], roots: list[Path]) -> di
     have_obs = pool.get("calls", 0) > 0
     git_roots = [r for r in roots if await _is_git(r)]
     tests = pool["tests"]
-    decided = [t for t in tests if t["outcome"] in ("passed", "failed")]
-
     git_budget = MAX_GIT_CHECKS
     partial = bool(pool.get("partial"))  # 풀이 잘려 일부 Run 을 못 봤다: 기록이 없다는 사실만으로 모순이라 할 수 없다
     for raw in sentences(text):
@@ -699,8 +766,14 @@ async def check_claims(text: str, pool: dict[str, Any], roots: list[Path]) -> di
         elif _TEST_CLAIM_RE.search(sent):
             counts = [int(x) for x in _PASS_COUNT_RE.findall(sent)]  # 앞에 pytest·테스트가 오면 정규식이 건수 그룹을 놓친다
             family = _test_family(sent)
+            if test_requirement or family == "github_ci":
+                candidates = _scoped_tests(tests, raw, test_requirement or "")
+                family = None
+            else:
+                candidates = [t for t in tests if not t["target"].startswith("github_ci:")]
+            decided = [t for t in candidates if t["outcome"] in ("passed", "failed")]
             family_tests = [t for t in decided if family and t["target"].startswith(family)]
-            if not tests:
+            if not candidates:
                 if have_obs and not partial:
                     contradictions.append({"code": "test_not_run", "detail": f"테스트 성공을 주장하지만 관측된 테스트 실행이 없다: {raw[:80]}"})
                 else:
@@ -728,6 +801,8 @@ async def check_claims(text: str, pool: dict[str, Any], roots: list[Path]) -> di
                 if last["outcome"] == "failed":
                     contradictions.append({"code": "test_failed", "detail":
                                            f"테스트 성공을 주장하지만 가장 최근 관측 테스트가 실패했다: {last['target']} {last.get('line') or ''}".strip()})
+                elif counts and not allowed and test_requirement:
+                    unverified.append({"code": "test_count_unobservable", "detail": "관측된 결과에 테스트 통과 건수가 없다"})
                 elif (bad := next((n for n in counts if allowed and n not in allowed), None)) is not None:
                     # 다른 Run의 실행 결과는 유효한 재사용 증거일 수 있지만, 범위가 다른 건수만으로
                     # 현재 주장을 반증할 수는 없다. 단일 Run 안에서 관측한 건수 불일치만 모순이다.

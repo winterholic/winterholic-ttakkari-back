@@ -1295,7 +1295,10 @@ async def manage_work(operation: Literal["get", "checkpoint"] = "get", revision:
     does not authorize completion. confirm_original_items=true alone no longer passes. get restores across engine/context changes.
     complete also checks done evidence against the Run events the server observed (commit SHAs, test runs and
     counts, named files, deploy results; earlier Runs and your workers count): a contradicting claim is rejected
-    with 422, a claim the server cannot check is kept as unverified. Evidence strings are assertions, not receipts."""
+    with 422. A requirement that explicitly calls for test execution also returns 422 until a matching test
+    result is observed. For GitHub Actions test requirements, include the run ID and observe
+    gh run view ID --json databaseId,status,conclusion,jobs with a successful test step. Other claims that
+    cannot be checked are kept as unverified. Evidence strings are assertions, not receipts."""
     return await _call("POST", "/work", {"operation": operation, "revision": revision, "state": state,
                                          "confirm_original_items": confirm_original_items,
                                          "original_item_dispositions": original_item_dispositions or []})

@@ -109,7 +109,8 @@ async def test_p0_2_complete_contract_is_archived_not_erased_by_user_request(cli
 
 
 # ---- P0-3 ---------------------------------------------------------------------------------------------
-async def test_p0_3_failed_run_defers_to_queued_user_run_and_live_worker(client, auth, make_dir):
+@pytest.mark.parametrize("error", ["connection reset by peer", "authentication failed 401"])
+async def test_p0_3_failed_run_defers_to_queued_user_run_and_live_worker(client, auth, make_dir, error):
     sess, h = await lead(client, auth, make_dir)
     sid = UUID(sess["id"])
     assert (await put(client, h, contract())).status_code == 200
@@ -117,8 +118,9 @@ async def test_p0_3_failed_run_defers_to_queued_user_run_and_live_worker(client,
     w = await make_worker(sid)
     await new_run(sid, session_id=w, status=RunStatus.running)
     failed = await new_run(sid)
-    await finish(failed, RunStatus.failed, error="connection reset by peer")
+    await finish(failed, RunStatus.failed, error=error)
     assert continuations(await queued(sid)) == [] and len(await queued(sid)) == 1
+    assert (await get(client, h))["state"]["status"] == "active"
     assert "transient_retries" not in await raw(sid)  # 소유자가 있으면 예산도 쓰지 않는다
 
 

@@ -1272,25 +1272,27 @@ async def manage_work(operation: Literal["get", "checkpoint"] = "get", revision:
                       original_item_dispositions: list[dict[str, Any]] | None = None) -> str:
     """Get/checkpoint this lead's durable goal contract before sustained work and after milestones.
     checkpoint uses the revision from get (stale writes rejected). state: goal, strategy, requirements
-    [{id,text,status:pending|review|done,evidence}], status:active|blocked|paused|complete, next_action;
+    [{id,text,status:pending|review|done|waiting|blocked,evidence,wait}], status:active|blocked|paused|complete, next_action;
     optional completed_work, validation, changed_files, decisions (lists of evidence/paths),
     replan_reason, blocker, pms_project_id. Preserve requirement ids/text and original goal when replanning.
     Done requires evidence; complete requires every requirement and linked PMS leaf done. Gate success
-    is intermediate. active requires next_action; blocked/paused requires exact blocker (pause: user request).
+    is intermediate. active requires next_action. Record an external wait on the affected requirement
+    using status=waiting and wait={target,reason,resume_condition}; keep other work active.
+    blocked/paused requires an exact blocker (pause: user request).
     Existing workers and queued Runs own pending execution; otherwise unfinished active work automatically
     continues. Progress is a requirement status moving forward, new changed_files/validation entries, or Run
     execution evidence (files/commits/tests); rewording completed_work or evidence is not progress. At most two
     automatic continuations follow the last progress (the one issued right after a progress turn is the first);
-    the next no-progress turn blocks. Account limits and model capacity wait for reset instead of retrying
+    the next no-progress turn stops the selected requirement when independent work is known.
+    An unscoped goal with no progress stops at the same bound. Account limits and model capacity wait for reset instead of retrying
     immediately; transient engine errors retry with backoff a bounded number of times. A complex user/desk
     request opens an auto contract (reshape it once with your own plan before any requirement is done);
     later user requests are kept in additional_requests (merge them into requirements with replan_reason),
     and a finished contract is archived in previous_contracts before a new one opens.
     complete first warns (409) when original request items look unmapped to requirements. Resend the same state
     with the top-level argument original_item_dispositions (next to state, not inside it), one entry per listed
-    item: {label, requirement_id} naming the done requirement that covers it, or {label, excluded: true, reason,
-    user_approved: true|false} when it is intentionally out of scope (unapproved exclusions stay flagged for the
-    user). confirm_original_items=true alone no longer passes. get restores across engine/context changes.
+    item: {label, requirement_id} naming the done requirement that covers it. An agent-authored exclusion
+    does not authorize completion. confirm_original_items=true alone no longer passes. get restores across engine/context changes.
     complete also checks done evidence against the Run events the server observed (commit SHAs, test runs and
     counts, named files, deploy results; earlier Runs and your workers count): a contradicting claim is rejected
     with 422, a claim the server cannot check is kept as unverified. Evidence strings are assertions, not receipts."""

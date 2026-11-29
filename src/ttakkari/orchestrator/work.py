@@ -164,7 +164,7 @@ class ItemDisposition(BaseModel):
     """계약 요구와 대응되지 않아 보이는 원본 요청 항목 하나의 처리 기록. boolean 확인으로는 항목이 통과하지 않는다.
 
     - 대응: 그 항목을 덮는 done 요구의 id(요구를 합치거나 다시 짠 경우 포함). 정성 검토(review)로 기록된다.
-    - 범위 제외: 근거와 사용자 승인 여부(true/false)를 반드시 적는다. 승인 없는 제외는 기록되고 사용자 확인 대상으로 남는다."""
+    - 범위 제외: 근거와 사용자 승인 주장(true/false)을 받는다. 에이전트의 주장은 완료 권한이 아니다."""
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     label: str = Field(min_length=1, max_length=80)
     run_id: str | None = Field(default=None, max_length=64)
@@ -253,7 +253,7 @@ async def view(db: AsyncSession, sid: uuid.UUID) -> dict:
     data["stop_reason"] = state.get("blocker", "") if status in ("blocked", "paused") else ""
     data["auto_resumable"] = status == "active"
     data["waiting_until"] = data.get("waiting_until") if status == "active" else None
-    data["user_intervention_needed"] = status in ("blocked", "paused") or bool(weak)
+    data["user_intervention_needed"] = bool(weak)
     waiting_deps = list(state.get("waiting_dependencies") or [])
     for r in reqs:
         if r.get("status") == "waiting" and r.get("wait"):
@@ -264,7 +264,9 @@ async def view(db: AsyncSession, sid: uuid.UUID) -> dict:
     usage_wait = bool(_wait_in_future(data.get("waiting_until")) and (
         data.get("usage_waits") or data.get("blocker_kind") in ("usage_limit", "model_capacity")))
     # 멈춘(paused/blocked) 목표는 기다리는 중이 아니다. 대기 종류는 active 일 때만 낸다.
-    data["wait_type"] = None if status != "active" else ("usage_limit" if usage_wait else ("external_dependency" if active_waits else None))
+    has_ready = any(r.get("status") in ("pending", "review") for r in reqs)
+    data["wait_type"] = None if status != "active" else (
+        "usage_limit" if usage_wait else ("external_dependency" if active_waits and not has_ready else None))
     data["has_partial_failure"] = any(r.get("status") == "blocked" for r in reqs) and status == "active"
     return data
 
@@ -273,7 +275,7 @@ async def summary(db: AsyncSession, sid: uuid.UUID) -> dict | None:
     """사용자 화면용 목표 상태 요약. 계약이 없으면 None. `view` 의 파생 로직을 재사용하고 읽기만 한다.
 
     원본 요청·이력·추가 요청 본문·금지 조건 같은 계약 내부는 담지 않는다. 대기(waiting)·사용자 중지(paused)·
-    사용자 조치 필요(blocked)를 phase/user_action 으로 가른다. Run 종료는 상태를 바꾸지 않는다."""
+    실행 중단(blocked)을 phase로, 실제 확인 요청을 user_action으로 표시한다."""
     data = await view(db, sid)
     state = data.get("state")
     if not state:
@@ -289,13 +291,29 @@ async def summary(db: AsyncSession, sid: uuid.UUID) -> dict | None:
     active_waits = data.get("waiting_dependencies", [])
     wait_type = data.get("wait_type")
     phase = {"blocked": "blocked", "paused": "paused", "complete": "complete"}.get(
-        status, "waiting" if (until or active_waits) else "running")
-    user_action = {"blocked": "intervene", "paused": "resume"}.get(status, "review" if weak or unapproved else "none")
+        status, "waiting" if (until or wait_type == "external_dependency") else "running")
+    # A stopped goal or an agent-authored approval flag is insufficient evidence of user authorization being needed.
+    user_action = "resume" if status == "paused" else ("review" if weak or unapproved else "none")
 
     sess = await db.get(ChatSession, sid)
     # 기다리는 의존성은 만료 시각이 있는 책임자다(등록 때 상한을 붙이고 만료 예약이 정리한다).
     has_owner = bool(data["running_tasks"]) or (status == "active" and bool(active_waits)) or (
         bool(sess) and bool(await _owner_exists(db, sess, None)))
+    children = select(ChatSession.id).where(ChatSession.parent_id == sid, ChatSession.archived_at.is_(None))
+    active_runs = (await db.execute(select(Run.status, Run.usage).where(
+        Run.status.in_(ACTIVE), (Run.session_id == sid) | Run.session_id.in_(children)))).all()
+    pending = data["pending_scope"]
+    task_counts = {
+        "total": len(state["requirements"]),
+        "completed": len(data["completed_scope"]),
+        "running": sum(run_status == RunStatus.running for run_status, _ in active_runs),
+        "ready": sum(r["status"] in ("pending", "review") for r in pending)
+        if status == "active" and until is None else 0,
+        "recovering": sum(run_status == RunStatus.queued and bool((usage or {}).get("work_continuation", {}).get("transient"))
+                          for run_status, usage in active_runs),
+        "external_waiting": sum(r["status"] == "waiting" for r in pending),
+        "needs_user": len(weak),
+    }
 
     def req(r: dict) -> dict:
         out = {"id": r["id"], "text": r["text"], "status": r["status"], "evidence": (r.get("evidence") or "")[:300]}
@@ -310,14 +328,15 @@ async def summary(db: AsyncSession, sid: uuid.UUID) -> dict | None:
             "waiting_until": until, "stop_reason": data["stop_reason"],
             "blocker_kind": data.get("blocker_kind") if status == "blocked" else None,
             "auto_resumable": status == "active", "user_action": user_action,
-            "user_intervention_needed": user_action in ("intervene", "review"),
+            "user_intervention_needed": user_action == "review",
             "additional_request_count": len(data.get("additional_requests") or []),
             "unapproved_scope_exclusions": len(unapproved),
             "updated_at": data.get("updated_at"),
             "wait_type": wait_type,
             "waiting_dependencies": active_waits,
             "has_partial_failure": bool(data.get("has_partial_failure")),
-            "has_owner": has_owner}
+            "has_owner": has_owner,
+            "task_counts": task_counts}
 
 
 def _request_record(run_id: uuid.UUID | str | None, prompt: str, origin: str) -> dict:
@@ -339,13 +358,9 @@ def _original_gaps(current: dict, requirements: list[dict]) -> list[dict]:
     return gaps
 
 
-def _resolve_gaps(gaps: list[dict], dispositions: list[ItemDisposition], requirements: list[dict],
-                  user_runs: list[tuple[Any, datetime]] | None = None) -> tuple[list[dict], list[dict]]:
-    """누락으로 보이는 원본 항목마다 대응 또는 범위 제외 기록이 있는지. (처리되지 않은 항목, 저장할 기록).
-
-    범위 제외의 user_approved 는 에이전트가 쓴 값이라 그대로 믿지 않는다. 그 항목을 요청한 Run 뒤에 사용자·접수 origin 의
-    Run(사용자 발화)이 하나라도 관측될 때만 승인으로 기록하고, 아니면 주장만 남겨 사용자 확인 대상(review)으로 둔다.
-    발화 내용이 승인인지는 코드로 못 정하므로 완료를 막지는 않는다."""
+def _resolve_gaps(gaps: list[dict], dispositions: list[ItemDisposition],
+                  requirements: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Match original request items to completed requirements and keep unauthorized exclusions unresolved."""
     done_ids = {r["id"] for r in requirements if r["status"] == "done"}
     unresolved: list[dict] = []
     records: list[dict] = []
@@ -355,12 +370,7 @@ def _resolve_gaps(gaps: list[dict], dispositions: list[ItemDisposition], require
         if disp is None:
             unresolved.append(gap)
         elif disp.excluded:
-            claimed = bool(disp.user_approved)
-            asked = next((at for rid, at in user_runs or [] if str(rid) == str(gap.get("run_id"))), None)
-            observed_after = any(asked is None or at > asked for rid, at in user_runs or []
-                                 if str(rid) != str(gap.get("run_id")))
-            records.append({**base, "kind": "excluded", "reason": disp.reason, "user_approved": claimed and observed_after,
-                            "approval_claimed": claimed, "approval_observed": observed_after, "evidence_kind": "review"})
+            unresolved.append({**gap, "why": "scope exclusion has no verified authorization"})
         elif disp.requirement_id in done_ids:
             records.append({**base, "kind": "mapped", "requirement_id": disp.requirement_id, "evidence_kind": "review"})
         else:
@@ -557,7 +567,7 @@ def _next_wait_due(state: dict) -> datetime | None:
 
 async def expire_overdue_waits(db: AsyncSession, sid: uuid.UUID) -> list[str]:
     """만료 예약이 깨어났을 때 호출한다. 기한이 지난 대기를 정리하고, 진행할 요구도 기다릴 요구도 없으면 목표를 blocked 로
-    멈춰 사용자에게 알린다(summary 의 phase=blocked, user_action=intervene). 아직 대기가 남았으면 다음 만료 시각에 예약을 다시 건다."""
+    멈추고 원인을 기록한다. 아직 대기가 남았으면 다음 만료 시각에 예약을 다시 건다."""
     sess = await db.get(ChatSession, sid)
     if sess is None or sess.kind != SessionKind.orchestrator or sess.archived_at:
         return []
@@ -577,7 +587,8 @@ async def expire_overdue_waits(db: AsyncSession, sid: uuid.UUID) -> list[str]:
         record(db, actor="system", action="work.dependency_expired", target_type="session", target_id=sid,
                detail={"waits": expired})
         unfinished = [r for r in state["requirements"] if r["status"] != "done"]
-        if unfinished and not any(r["status"] in ("pending", "review", "waiting") for r in unfinished):
+        if unfinished and not _next_wait_due(state) and not any(
+                r["status"] in ("pending", "review", "waiting") for r in unfinished):
             _block(rec, state, "dependency_expired", f"외부 의존성 대기가 만료됐다: {', '.join(expired)[:1500]}. 대기 대상을 확인하고 재지시하라")
         row.value = rec
     if (rec.get("state") or state)["status"] == "active" and (due := _next_wait_due(rec.get("state") or state)) is not None:
@@ -598,6 +609,13 @@ async def checkpoint(db: AsyncSession, sess: ChatSession, body: WorkIn) -> dict:
     await _reconcile_immediate_dependencies(db, value)
     previous = current.get("state")
     _stamp_wait_timeouts(value, previous)
+    if value["status"] == "blocked" and (previous or {}).get("status") != "paused":
+        ready = next((r for r in value["requirements"] if r["status"] in ("pending", "review")), None)
+        if ready or _next_wait_due(value):
+            # Keep the stop report for diagnostics. Status follows the individual requirements so the
+            # finish hook can keep independent work moving or arm the existing dependency watchdog.
+            value["status"] = "active"
+            value["next_action"] = ready["text"] if ready else "외부 의존성이 충족되면 이어간다."
     # 자동 접수 계약은 아직 아무 요구도 완료되지 않았다면 기획이 자기 계획으로 한 번 재구성할 수 있다.
     reshape = bool(previous) and bool(current.get("auto_generated")) and not any(
         r["status"] == "done" for r in previous["requirements"])
@@ -657,18 +675,15 @@ async def checkpoint(db: AsyncSession, sess: ChatSession, body: WorkIn) -> dict:
     if value["status"] == "complete":
         gaps = _original_gaps(current, value["requirements"])
         if gaps:
-            user_runs = [(rid, at) for rid, at in (await db.execute(
-                select(Run.id, Run.created_at).where(Run.session_id == sess.id, Run.origin.in_(INTAKE_ORIGINS))
-                .order_by(Run.created_at).limit(200))).all()]
-            unresolved, records = _resolve_gaps(gaps, body.original_item_dispositions, value["requirements"], user_runs)
+            unresolved, records = _resolve_gaps(gaps, body.original_item_dispositions, value["requirements"])
             if unresolved:
                 listed = "; ".join(f"{g['label']}: {g['text'][:60]}" + (f" ({g['why']})" if g.get("why") else "")
                                    for g in unresolved[:12])
                 raise HTTPException(409, "original request items look unmapped to contract requirements "
                                     f"({len(unresolved)}): {listed}. Resend the same complete checkpoint with the top-level "
                                     "manage_work argument original_item_dispositions=[...] (a sibling of state): for each item "
-                                    '{"label": ..., "requirement_id": <done requirement covering it>} or, if intentionally out of '
-                                    'scope, {"label": ..., "excluded": true, "reason": ..., "user_approved": true|false}. '
+                                    '{"label": ..., "requirement_id": <done requirement covering it>}. '
+                                    "An exclusion without verified authorization leaves the goal unfinished. "
                                     "confirm_original_items=true alone is not accepted")
             keys = {(r["label"], r.get("run_id")) for r in records}
             dispositions = [d for d in dispositions if (d["label"], d.get("run_id")) not in keys] + records
@@ -1303,8 +1318,8 @@ def _new_continuation(sess: ChatSession, run: Run | None, rec: dict, prompt: str
 async def after_run(db: AsyncSession, sess: ChatSession, run: Run) -> uuid.UUID | None:
     """기획 Run 이 끝났을 때 계약을 정리하고 필요하면 후속 Run 하나를 만든다. 계약은 여기서 만들지 않는다.
 
-    순서: 사용자 중단(최우선) → 증거로 진전 판정·저장 → 영구 실패는 blocked → 소유자(대기·실행 Run, 작업자, 예약) 있으면
-    중복 생성 없이 종료 → 일시 실패 대기·재시도 / 성공 후 미완료 이어가기."""
+    순서: 사용자 중단(최우선) → 진전 저장 → 요구별 대기·복구 판정 → 살아 있는 소유자의 작업 보존 →
+    영구 오류 기록 / 일시 실패 재시도 / 성공 후 미완료 이어가기."""
     if sess.kind != SessionKind.orchestrator or sess.archived_at:
         return None
     await db.scalar(select(ChatSession.id).where(ChatSession.id == sess.id).with_for_update())
@@ -1372,13 +1387,6 @@ async def after_run(db: AsyncSession, sess: ChatSession, run: Run) -> uuid.UUID 
                                                               else "cancelled without a recorded requester"))
     kind = (failure_kind(run.error) if run.status == RunStatus.failed else "engine_transient") if failed else None
 
-    if failed and kind == "permanent":
-        reason = f"{run.engine} Run {run.id} failed: {run.error or 'unknown failure'}"
-        _block(rec, state, "permanent_failure", reason)
-        row.value = rec
-        events.append(db, run, "work.blocked", {"reason": reason[:2000], "failure_kind": kind})
-        return None
-
     # 기한이 지난 외부 의존성 대기는 여기서 정리한다. 대기를 선언만 해서 무진전 예산을 무기한 보호하지 못한다.
     state, expired = _expire_overdue_waits(state, utcnow())
     if expired:
@@ -1386,6 +1394,20 @@ async def after_run(db: AsyncSession, sess: ChatSession, run: Run) -> uuid.UUID 
         rec["revision"] = rec["revision"] + 1
         rec.pop("waiting_until", None)
         events.append(db, run, "work.dependency_expired", {"waits": expired})
+    owner_exists = await _owner_exists(db, sess, run)
+    continuation_marker = (run.usage or {}).get("work_continuation") or {}
+    focused_id = continuation_marker.get("requirement_id") if isinstance(continuation_marker, dict) else None
+    if (focused_id and not owner_exists and not failed
+            and rec.get("unchanged_continuations", 0) >= MAX_UNCHANGED_CONTINUATIONS):
+        focused = next((r for r in state["requirements"]
+                        if r["id"] == focused_id and r["status"] in ("pending", "review")), None)
+        if focused:
+            reason = f"자동 후속 {MAX_UNCHANGED_CONTINUATIONS}회에서 진전 미관측 (마지막 Run {run.id})"
+            blocked = {**focused, "status": "blocked",
+                       "evidence": " ".join(filter(None, [reason, focused.get("evidence")]))[:2000]}
+            state = {**state, "requirements": [blocked if r is focused else r for r in state["requirements"]]}
+            rec.update(state=state, revision=rec["revision"] + 1, unchanged_continuations=0)
+            events.append(db, run, "work.requirement_blocked", {"requirement_id": focused_id, "reason": reason})
     reqs = state.get("requirements") or []
     unfinished = [r for r in reqs if r["status"] != "done"]
     waiting_reqs = [r for r in unfinished if r["status"] == "waiting"]
@@ -1393,7 +1415,7 @@ async def after_run(db: AsyncSession, sess: ChatSession, run: Run) -> uuid.UUID 
     pending_reqs = [r for r in unfinished if r["status"] in ("pending", "review")]
     open_state_waits = [w for w in state.get("waiting_dependencies") or [] if not w.get("satisfied")]
 
-    if unfinished and not pending_reqs and not waiting_reqs:
+    if unfinished and not pending_reqs and not waiting_reqs and not open_state_waits and not owner_exists:
         reason = f"모든 미완료 요구사항({len(blocked_reqs)}건)이 차단(blocked)되었습니다."
         if expired:
             reason = f"외부 의존성 대기가 만료됐다: {', '.join(expired)[:1500]}. 대기 대상을 확인하고 재지시하라. " + reason
@@ -1419,11 +1441,18 @@ async def after_run(db: AsyncSession, sess: ChatSession, run: Run) -> uuid.UUID 
         })
         return None
 
-    if await _owner_exists(db, sess, run):
+    if owner_exists:
         # 예약이 소유자이면 다음 예약 시각을 대기로 보여 준다. 다른 소유자(실행 중 Run·작업자)만 있으면 그대로 둔다.
         if due := min((r.due_at for r in await _owning_schedules(db, sess.id)), default=None):
             rec["waiting_until"] = due.isoformat()
         row.value = rec
+        return None
+
+    if kind == "permanent":
+        reason = f"{run.engine} Run {run.id} failed: {run.error or 'unknown failure'}"
+        _block(rec, state, "permanent_failure", reason)
+        row.value = rec
+        events.append(db, run, "work.blocked", {"reason": reason[:2000], "failure_kind": kind})
         return None
 
     until: float | None = None
@@ -1480,6 +1509,13 @@ async def after_run(db: AsyncSession, sess: ChatSession, run: Run) -> uuid.UUID 
             events.append(db, run, "work.blocked", {"reason": rec["state"]["blocker"]})
             return None
         rec["unchanged_continuations"] = count + 1
+        if pending_reqs and (waiting_reqs or blocked_reqs):
+            # A split contract identifies work that can proceed separately from a waiting or failed item.
+            focus = pending_reqs[0]
+            extra["requirement_id"] = focus["id"]
+            if state["next_action"] != focus["text"]:
+                state = {**state, "next_action": focus["text"]}
+                rec.update(state=state, revision=rec["revision"] + 1)
         prompt = _continuation_prompt(state, rec, header="[미완료 목표 자동 이어가기] 중간 Gate/턴 종료는 목표 완료가 아니다.",
                                       ev_line=evidence_line(ev))
     continuation = _new_continuation(sess, run, rec, prompt, until=until, extra=extra)

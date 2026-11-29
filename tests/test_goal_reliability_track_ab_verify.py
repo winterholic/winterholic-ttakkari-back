@@ -14,7 +14,7 @@ from test_worker_completion import _spawn
 from ttakkari.config import get_settings
 from ttakkari.db import sessionmaker
 from ttakkari.models import ChatSession, Run, RunOrigin, RunStatus
-from ttakkari.orchestrator import observed, work
+from ttakkari.orchestrator import observed
 from ttakkari.orchestrator.goal_signals import extract_items, unreported_items
 from ttakkari.runs import completion
 from ttakkari.runs.manager import manager
@@ -268,28 +268,22 @@ def _exclusion(complete_state):
             {"label": "4", "excluded": True, "reason": "배포는 별도 단계로 진행하기로 합의", "user_approved": True}]
 
 
-async def test_user_approved_claim_without_a_later_user_message_is_flagged_for_review(client, auth, make_dir):
+async def test_user_approved_claim_without_a_later_user_message_leaves_required_item_open(client, auth, make_dir):
     sid, h, _rev, complete = await _complete_state(client, auth, make_dir)
     res = await put(client, h, complete, original_item_dispositions=_exclusion(complete))
-    assert res.status_code == 200, res.text  # 코드로 확정 못 하는 것은 거부하지 않고 검토 대상으로 둔다
-    rec = next(d for d in (await raw(sid))["original_item_dispositions"] if d["kind"] == "excluded")
-    assert rec["approval_claimed"] is True and rec["approval_observed"] is False and rec["user_approved"] is False
-    assert (await raw(sid))["state"]["status"] == "complete"
-    async with sessionmaker()() as db:
-        data = await work.summary(db, sid)
-    assert data["unapproved_scope_exclusions"] == 1 and data["user_action"] == "review"
+    assert res.status_code == 409
+    assert "scope exclusion has no verified authorization" in res.text
+    assert (await raw(sid))["state"]["status"] == "active"
 
 
-async def test_user_approved_claim_after_a_later_user_message_is_recorded_as_approved(client, auth, make_dir):
+async def test_unrelated_user_message_cannot_authorize_omitting_a_required_item(client, auth, make_dir):
     sid, h, _rev, complete = await _complete_state(client, auth, make_dir)
     await asyncio.sleep(0.01)
-    await request(sid, "배포는 나중에 하고 나머지 먼저 마무리해줘", origin=RunOrigin.user)
+    await request(sid, "지금 상태 알려줘", origin=RunOrigin.user)
     res = await put(client, h, complete, original_item_dispositions=_exclusion(complete))
-    assert res.status_code == 200, res.text
-    rec = next(d for d in (await raw(sid))["original_item_dispositions"] if d["kind"] == "excluded")
-    assert rec["approval_observed"] is True and rec["user_approved"] is True
-    async with sessionmaker()() as db:
-        assert (await work.summary(db, sid))["unapproved_scope_exclusions"] == 0
+    assert res.status_code == 409
+    assert "scope exclusion has no verified authorization" in res.text
+    assert (await raw(sid))["state"]["status"] == "active"
 
 
 async def test_requirement_id_must_point_to_an_existing_requirement(client, auth, make_dir):

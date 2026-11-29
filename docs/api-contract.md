@@ -183,10 +183,12 @@ payload 는 `{title, body, url, tag}`:
 | `running` | 진행 중(후속 Run·작업자가 이어가는 중) | `none` | `false` | `true` |
 | `waiting` | 계정 한도·엔진 오류를 기다리는 중. `waiting_until` 에 자동 재개 | `none` | `false` | `true` |
 | `paused` | 사용자 중지. 자동으로 이어가지 않는다. 다시 지시하면 이어간다 | `resume` | `false` | `false` |
-| `blocked` | 막힘(영구 오류·진전 없음·대기 상한 초과). `stop_reason`·`blocker_kind` 를 풀어야 한다 | `intervene` | `true` | `false` |
+| `blocked` | 자동 실행 중단(영구 오류·진전 없음·대기 상한 초과). `stop_reason`·`blocker_kind` 로 원인을 표시한다 | `none` | `false` | `false` |
 | `complete` | 모든 요구가 증거와 함께 완료 | `none` | `false` | `false` |
 
-`user_action=review` 는 완료로 적힌 요구의 증거가 완료 단어뿐일 때(`user_intervention_needed=true`). 대기(`waiting`)·사용자 중지(`paused`)·사용자 조치(`blocked`)를 같은 색·문구로 섞지 말 것.
+`user_action=review` 는 완료 근거가 부족하거나 승인되지 않은 범위 제외가 있을 때(`user_intervention_needed=true`). 에이전트가 기록한 `requires_approval` 은 의존성 설명이며 사용자 승인 요청을 발행하는 권한이 아니다. 독립 요구가 남아 있으면 일부 외부 의존성이 있어도 목표를 계속 진행한다.
+
+상세 화면용 `task_counts` 에서 `total`, `completed`, `ready`, `external_waiting`, `needs_user` 는 목표 요구 개수다. `running` 과 `recovering` 은 각각 실제 진행 중인 Run과 재시도를 위해 큐에 든 Run 개수다. 요구 ↔ Run 연결은 필수 관계가 아니므로 이 값들을 합산해 전체 요구 개수를 계산하지 않는다.
 
 ```jsonc
 // phase=running (작업자 실행 중)

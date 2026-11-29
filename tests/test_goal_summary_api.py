@@ -27,7 +27,7 @@ SUMMARY_KEYS = {
     "status", "phase", "goal", "revision", "completed", "pending", "completed_count", "pending_count", "running_tasks",
     "next_action", "waiting_until", "stop_reason", "blocker_kind", "auto_resumable", "user_action",
     "user_intervention_needed", "additional_request_count", "updated_at",
-    "wait_type", "waiting_dependencies", "has_partial_failure", "has_owner",
+    "wait_type", "waiting_dependencies", "has_partial_failure", "has_owner", "task_counts",
 }
 NUMBERED4 = ("다음 4단계 백엔드 작업을 진행해 주세요.\n1. 데이터베이스 마이그레이션 스키마 작성 및 적용\n"
              "2. 신규 API 엔드포인트 구현 및 입력 유효성 검사\n3. 단위 테스트 및 통합 테스트 작성 후 통과 확인\n"
@@ -82,6 +82,8 @@ async def test_active_contract_summary_shape_and_progress(client, auth, make_dir
     assert [r["id"] for r in got["completed"]] == ["A"] and got["completed"][0]["evidence"] == "pytest -q: 3 passed"
     assert [r["id"] for r in got["pending"]] == ["B"] and (got["completed_count"], got["pending_count"]) == (1, 1)
     assert got["running_tasks"] == ["작업자 하나"]
+    assert got["task_counts"] == {"total": 2, "completed": 1, "running": 1, "ready": 1,
+                                  "recovering": 0, "external_waiting": 0, "needs_user": 0}
     assert (got["auto_resumable"], got["user_action"], got["user_intervention_needed"], got["waiting_until"]) == (True, "none", False, None)
     # 응답에 계약 내부(원본 요청·이력·추가 요청 본문·금지 조건)는 없다.
     body = (await client.get(f"/api/sessions/{sid}", headers=auth)).text
@@ -105,6 +107,7 @@ async def test_waiting_usage_limit_is_distinguished_from_stop_and_block(client, 
     await finish(await new_run(sid), RunStatus.failed, error="You've hit your usage limit. Try again in 3 hours.")
     got = await summary_of(client, auth, sid)
     assert (got["status"], got["phase"]) == ("active", "waiting")
+    assert got["task_counts"]["recovering"] == 1 and got["task_counts"]["ready"] == 0
     assert got["waiting_until"] is not None and got["auto_resumable"] is True
     assert (got["user_action"], got["user_intervention_needed"], got["stop_reason"]) == ("none", False, "")
     from datetime import datetime
@@ -139,14 +142,14 @@ async def test_expired_usage_wait_is_not_counted_as_usage_limit_wait(client, aut
 
 
 async def test_blocked_paused_and_complete_summaries(client, auth, make_dir):
-    # blocked: 영구 실패 → 사용자 조치 필요
+    # 영구 실패의 오류 분류와 사용자 조치 요구는 독립적이다.
     sess, h = await lead(client, auth, make_dir)
     sid = UUID(sess["id"])
     assert (await put(client, h, contract())).status_code == 200
     await finish(await new_run(sid), RunStatus.failed, error="authentication failed 401")
     got = await summary_of(client, auth, sid)
-    assert (got["status"], got["phase"], got["user_action"]) == ("blocked", "blocked", "intervene")
-    assert got["user_intervention_needed"] is True and got["auto_resumable"] is False
+    assert (got["status"], got["phase"], got["user_action"]) == ("blocked", "blocked", "none")
+    assert got["user_intervention_needed"] is False and got["auto_resumable"] is False
     assert got["blocker_kind"] == "permanent_failure" and "authentication failed" in got["stop_reason"]
     # paused: 사용자 중지 → 조치가 필요한 막힘이 아니라 중지
     sess, h = await lead(client, auth, make_dir)

@@ -113,11 +113,21 @@ class GoalRequirementOut(BaseModel):
     wait: dict[str, Any] | None = None
 
 
+class GoalTaskCounts(BaseModel):
+    total: int
+    completed: int
+    running: int
+    ready: int
+    recovering: int
+    external_waiting: int
+    needs_user: int
+
+
 class GoalSummary(BaseModel):
     """기획 세션의 목표 상태 요약(읽기 전용). 목표 계약 전체(원본 요청·이력·내부 기록)는 담지 않는다.
 
     phase 가 화면 분기의 기준이다: running(진행 중) | waiting(한도·오류 대기, 자동 재개) | paused(사용자 중지)
-    | blocked(막힘, 사용자 조치 필요) | complete(완료). Run 이 끝났다는 사실만으로 complete 가 되지 않는다."""
+    | blocked(더 이어갈 수 없는 상태) | complete(완료). Run 이 끝났다는 사실만으로 complete 가 되지 않는다."""
     status: Literal["active", "blocked", "paused", "complete"]
     phase: Literal["running", "waiting", "paused", "blocked", "complete"]
     goal: str
@@ -142,6 +152,7 @@ class GoalSummary(BaseModel):
     waiting_dependencies: list[dict[str, Any]] = Field(default_factory=list)
     has_partial_failure: bool = False
     has_owner: bool = False
+    task_counts: GoalTaskCounts | None = None
 
 
 class SessionOut(ORM):

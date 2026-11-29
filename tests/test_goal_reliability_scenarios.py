@@ -89,6 +89,71 @@ async def test_scenario_01_three_of_ten_done_then_normal_exit_keeps_seven_and_co
     assert "completed_scope" not in await raw(sid)  # 파생 필드는 응답에만 붙고 저장되지 않는다
 
 
+async def test_agent_checkpoint_cannot_stop_goal_with_independent_work(client, auth, make_dir):
+    sess, h = await lead(client, auth, make_dir)
+    sid = UUID(sess["id"])
+    requirements = [
+        {"id": str(i), "text": f"데이터 검사 {i}", "status": "done", "evidence": "pytest -q: 1 passed"}
+        for i in range(1, 6)
+    ]
+    requirements += [
+        {"id": str(i), "text": f"격리 시험 {i}", "status": "waiting", "wait": {
+            "target": f"runner:{i}", "reason": "실행 환경 대기", "requires_approval": True,
+        }} for i in range(6, 9)
+    ]
+    requirements += [{"id": str(i), "text": f"독립 검증 {i}", "status": "pending"} for i in range(9, 49)]
+    run = await new_run(sid)
+    response = await put(client, h, contract(reqs=requirements, status="blocked", blocker="담당자 승인 필요",
+                                             next_action="담당자 승인이 오면 계속"))
+    assert response.status_code == 200
+    await finish(run, result_text="담당자 승인 대기입니다.")
+
+    summary = (await client.get(f"/api/sessions/{sid}", headers=auth)).json()["goal_summary"]
+    assert (summary["status"], summary["completed_count"], summary["pending_count"]) == ("active", 5, 43)
+    assert summary["user_action"] == "none" and not summary["user_intervention_needed"]
+    assert summary["phase"] == "running"
+    assert summary["task_counts"] == {"total": 48, "completed": 5, "running": 0, "ready": 40,
+                                      "recovering": 0, "external_waiting": 3, "needs_user": 0}
+    assert [item["status"] for item in summary["pending"][:4]] == ["waiting", "waiting", "waiting", "pending"]
+    followups = continuations(await queued(sid))
+    assert len(followups) == 1
+    assert "다음 동작: 독립 검증 9" in followups[0].prompt
+    assert "담당자 승인이 오면 계속" not in followups[0].prompt
+
+
+async def test_agent_checkpoint_with_only_waiting_work_preserves_external_wait(client, auth, make_dir):
+    sess, h = await lead(client, auth, make_dir)
+    sid = UUID(sess["id"])
+    req = {"id": "R", "text": "격리 실행", "status": "waiting", "wait": {"target": "external-runner"}}
+    assert (await put(client, h, contract(reqs=[req], status="blocked", blocker="러너 대기"))).status_code == 200
+    await finish(await new_run(sid))
+    summary = (await client.get(f"/api/sessions/{sid}", headers=auth)).json()["goal_summary"]
+    assert (summary["status"], summary["phase"], summary["user_action"]) == ("active", "waiting", "none")
+    assert continuations(await queued(sid)) == []
+
+
+async def test_retry_bound_moves_to_other_independent_work(client, auth, make_dir):
+    sess, h = await lead(client, auth, make_dir)
+    sid = UUID(sess["id"])
+    reqs = [
+        {"id": "W", "text": "외부 러너 결과", "status": "waiting", "wait": {"target": "external-runner"}},
+        {"id": "A", "text": "독립 분석 A", "status": "pending"},
+        {"id": "B", "text": "독립 분석 B", "status": "pending"},
+    ]
+    assert (await put(client, h, contract(reqs=reqs))).status_code == 200
+    await finish(await new_run(sid))
+
+    for _ in range(work.MAX_UNCHANGED_CONTINUATIONS):
+        [run] = continuations(await queued(sid))
+        await finish(run.id, result_text="이번 대상에서 결과를 얻지 못했습니다.")
+
+    stored = await get(client, h)
+    assert stored["state"]["status"] == "active"
+    assert [r["status"] for r in stored["state"]["requirements"]] == ["waiting", "blocked", "pending"]
+    [next_run] = continuations(await queued(sid))
+    assert "다음 동작: 독립 분석 B" in next_run.prompt
+
+
 async def test_scenario_02_completion_declaration_with_unfinished_work_is_blocked(client, auth, make_dir, monkeypatch):
     from ttakkari.config import get_settings
     monkeypatch.setattr(get_settings(), "worker_completion_contract", True)
@@ -373,8 +438,8 @@ async def test_scenario_10_followup_scope_change_links_prior_completion_evidence
     assert (await put(client, h, complete, confirm_original_items=True)).status_code == 409
     disps = [{"label": "2", "requirement_id": "R3"},
              {"label": "3", "excluded": True, "reason": "배포는 별도 단계로 진행하기로 사용자와 합의", "user_approved": True}]
-    assert (await put(client, h, complete, original_item_dispositions=disps)).status_code == 200
-    assert (await raw(sid))["original_item_dispositions"]
+    assert (await put(client, h, complete, original_item_dispositions=disps)).status_code == 409
+    assert (await raw(sid))["state"]["status"] == "active"
 
     # (b) 완료된 계약 뒤 새 요청: 이전 완료 기록은 지우지 않고 보관하고 새 계약을 연다.
     sess, h = await lead(client, auth, make_dir)

@@ -239,7 +239,8 @@ async def test_e3_explicit_resume_activates_paused_and_blocked_contracts(client,
 
     # blocked 계약도 동일하게 재개되는지 검증
     cur = await get(client, h)
-    blocked_state = {**cur["state"], "status": "blocked", "blocker": "오류로 인한 차단"}
+    blocked_state = {**cur["state"], "status": "blocked", "blocker": "오류로 인한 차단",
+                     "requirements": [{**r, "status": "blocked"} for r in cur["state"]["requirements"]]}
     assert (await put(client, h, blocked_state, revision=cur["revision"])).status_code == 200
     assert (await get(client, h))["state"]["status"] == "blocked"
 

@@ -109,7 +109,8 @@ async def test_overdue_wait_blocks_goal_and_tells_user_instead_of_waiting_foreve
     assert stored["state"]["requirements"][0]["status"] == "blocked"
     async with sessionmaker()() as db:
         summary = await work.summary(db, sid)
-    assert summary["phase"] == "blocked" and summary["user_action"] == "intervene"
+    assert summary["phase"] == "blocked" and summary["user_action"] == "none"
+    assert not summary["user_intervention_needed"]
     assert summary["wait_type"] is None, "멈춘 목표를 기다리는 중으로 표시하면 안 된다"
 
 
@@ -276,10 +277,12 @@ async def test_explicit_resume_gives_fresh_budget(client, auth, make_dir):
     """checkpoint 로 재개하면 무진전 예산이 초기화된다. 사용자 요청으로 재개해도 같아야 한다(바로 다시 blocked 되면 안 된다)."""
     sess, h = await lead(client, auth, make_dir)
     sid = UUID(sess["id"])
-    assert (await put(client, h, contract(status="blocked", blocker="무진전"))).status_code == 200
+    assert (await put(client, h, contract())).status_code == 200
     async with sessionmaker()() as db:
         row = await db.get(AppSetting, work.key(sid))
-        row.value = {**row.value, "unchanged_continuations": 2, "usage_waits": 3}
+        # A persisted pre-P0 goal that still has pending requirements after the retry limit.
+        row.value = {**row.value, "state": {**row.value["state"], "status": "blocked", "blocker": "무진전"},
+                     "unchanged_continuations": 2, "usage_waits": 3}
         await db.commit()
     r = await client.post(f"/api/sessions/{sess['id']}/runs", headers=auth, json={"prompt": "다시 재개해줘"})
     assert r.status_code == 202

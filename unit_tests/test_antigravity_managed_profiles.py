@@ -208,15 +208,105 @@ def test_usage_probe_does_not_claim_identity_without_user_confirmation(tmp_path,
     assert 'principal' not in accounts.status(p.home) or accounts.status(p.home)['principal'] is None
 
 
-def test_confirm_requires_successful_usage_and_explicit_identity(tmp_path, monkeypatch):
+def _probe_reporting(email, method='consumer'):
+    """Fake agy probe that writes the CLI's own auth log line, as agy 1.5.21 does."""
+    def probe(home, env, log_file=None):
+        if email and log_file:
+            Path(log_file).write_text(
+                'I1201 09:44:56.815815 1 auth.go:157] ChainedAuth: authenticated via keyring (effective: keyring)\n'
+                f'I1201 09:44:56.815826 1 server_oauth.go:221] applyAuthResult: email={email}, authMethod={method}, quotaProject=\n')
+        return '1.5.21', {'status': 'SUCCESS'}
+    return probe
+
+
+def test_confirm_requires_cli_reported_identity_to_match(tmp_path, monkeypatch):
     p = accounts.allocate(tmp_path, uuid4())
     monkeypatch.setattr(accounts, 'execution_env', lambda home, env, **kw: {'HOME': str(home)})
-    monkeypatch.setattr(accounts, '_probe_cli', lambda *a: ('1.4.0', {'status': 'SUCCESS'}))
+    monkeypatch.setattr(accounts, '_probe_cli', _probe_reporting('Second@example.test'))
     accounts.check(p.home, principal='second@example.test', confirm_isolated_login=True)
     state = accounts.status(p.home)
     assert state['auth_state'] == 'ready'
-    assert state['principal'] == 'second@example.test'
-    assert state['identity_source'] == 'user_confirmed_cli_login'
+    assert state['principal'] == 'Second@example.test'
+    assert state['identity_source'] == 'cli_auth_log'
+    assert state['observed_auth_method'] == 'consumer'
+
+
+def test_confirm_refuses_when_saved_signin_is_another_account(tmp_path, monkeypatch):
+    # Reproduces the reported case: the profile keychain held the browser's default Google account.
+    p = accounts.allocate(tmp_path, uuid4())
+    monkeypatch.setattr(accounts, 'execution_env', lambda home, env, **kw: {'HOME': str(home)})
+    monkeypatch.setattr(accounts, '_probe_cli', _probe_reporting('host@example.test'))
+    with pytest.raises(accounts.ProfileError, match='identity_mismatch'):
+        accounts.check(p.home, principal='second@example.test', confirm_isolated_login=True)
+    state = accounts.status(p.home)
+    assert state['auth_state'] == 'identity_mismatch'
+    assert state['observed_principal'] == 'host@example.test'
+    assert state.get('principal') is None
+    assert not accounts.is_ready(p.home)
+
+
+def test_confirm_fails_closed_when_cli_does_not_report_identity(tmp_path, monkeypatch):
+    p = accounts.allocate(tmp_path, uuid4())
+    monkeypatch.setattr(accounts, 'execution_env', lambda home, env, **kw: {'HOME': str(home)})
+    monkeypatch.setattr(accounts, '_probe_cli', _probe_reporting(None))
+    with pytest.raises(accounts.ProfileError, match='identity_unobserved'):
+        accounts.check(p.home, principal='second@example.test', confirm_isolated_login=True)
+    assert not accounts.is_ready(p.home)
+
+
+def test_confirm_refuses_identity_already_used_by_another_slot(tmp_path, monkeypatch):
+    p = accounts.allocate(tmp_path, uuid4())
+    monkeypatch.setattr(accounts, 'execution_env', lambda home, env, **kw: {'HOME': str(home)})
+    monkeypatch.setattr(accounts, '_probe_cli', _probe_reporting('host@example.test'))
+    with pytest.raises(accounts.ProfileError, match='identity_duplicate'):
+        accounts.check(p.home, principal='host@example.test', confirm_isolated_login=True,
+                       forbidden_principals=('HOST@example.test',))
+    assert not accounts.is_ready(p.home)
+
+
+def test_recheck_revokes_ready_profile_switched_to_other_account(tmp_path, monkeypatch):
+    p = accounts.allocate(tmp_path, uuid4())
+    monkeypatch.setattr(accounts, 'execution_env', lambda home, env, **kw: {'HOME': str(home)})
+    monkeypatch.setattr(accounts, '_probe_cli', _probe_reporting('second@example.test'))
+    accounts.check(p.home, principal='second@example.test', confirm_isolated_login=True)
+    monkeypatch.setattr(accounts, '_probe_cli', _probe_reporting('other@example.test'))
+    with pytest.raises(accounts.ProfileError, match='identity_mismatch'):
+        accounts.check(p.home)
+    assert not accounts.is_ready(p.home)
+
+
+def test_recheck_upgrades_user_confirmed_profile_when_cli_agrees(tmp_path, monkeypatch):
+    p = accounts.allocate(tmp_path, uuid4())
+    import json
+    data = json.loads(p.manifest.read_text())
+    data.update(auth_state='ready', principal='second@example.test', identity_source='user_confirmed_cli_login',
+                identity_confirmed_at=1.0)
+    p.manifest.write_text(json.dumps(data))
+    monkeypatch.setattr(accounts, 'execution_env', lambda home, env, **kw: {'HOME': str(home)})
+    monkeypatch.setattr(accounts, '_probe_cli', _probe_reporting('second@example.test'))
+    accounts.check(p.home)
+    assert accounts.status(p.home)['identity_source'] == 'cli_auth_log'
+    assert accounts.is_ready(p.home)
+    # A probe whose log lacks the line keeps an existing approval rather than guessing.
+    monkeypatch.setattr(accounts, '_probe_cli', _probe_reporting(None))
+    accounts.check(p.home)
+    assert accounts.is_ready(p.home)
+
+
+def test_identity_is_read_only_from_auth_result_line(tmp_path):
+    log = tmp_path / 'cli.log'
+    log.write_text('Please visit https://accounts.google.com/o/oauth2/auth?login_hint=x@example.test\n'
+                   'applyAuthResult: email=first@example.test, authMethod=consumer, quotaProject=\n'
+                   'applyAuthResult: email=last@example.test, authMethod=consumer, quotaProject=\n')
+    assert accounts._identity_from_log(log) == ('last@example.test', 'consumer')
+    assert accounts._identity_from_log(tmp_path / 'missing.log') is None
+
+
+def test_login_guidance_names_saved_account_and_official_logout():
+    text = accounts._login_guidance('host@example.test', 'second@example.test')
+    assert 'host@example.test' in text and '/logout' in text and 'second@example.test' in text
+    assert 'Antigravity will ask you to sign in' in accounts._login_guidance(None, None)
+    assert 'refuse' in accounts._after_login('host@example.test', 'second@example.test')
 
 
 def test_probe_network_failure_keeps_auth_state_distinct(tmp_path, monkeypatch):

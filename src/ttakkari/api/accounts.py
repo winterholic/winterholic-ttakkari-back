@@ -870,6 +870,42 @@ async def copilot_check(account_id: uuid.UUID, _: User, db: Db, request: Request
     return _out(a)
 
 
+async def _antigravity_taken_principals(db: Db, account_id: uuid.UUID) -> tuple[str, ...]:
+    """Google accounts other Antigravity slots already use; one identity in two slots only splits the same quota."""
+    from ttakkari import antigravity_accounts as managed
+    rows = (await db.scalars(select(EngineAccount).where(EngineAccount.engine == "antigravity",
+                                                         EngineAccount.id != account_id))).all()
+    taken: list[str] = []
+    for other in rows:
+        if other.config_dir is None:
+            if host := await asyncio.to_thread(managed.observe_host_identity):
+                taken.append(host)
+            continue
+        try:
+            if p := managed.status(other.config_dir).get("principal"):
+                taken.append(p)
+        except (ValueError, OSError):
+            continue
+    return tuple(taken)
+
+
+def _antigravity_check_message(code: str, config_dir: str, expected: str | None) -> str:
+    from ttakkari import antigravity_accounts as managed
+    try:
+        observed = managed.status(config_dir).get("observed_principal")
+    except (ValueError, OSError):
+        observed = None
+    if code == "identity_mismatch":
+        return (f"이 계정 프로필은 {observed or '다른 Google 계정'}으로 로그인돼 있어요. 입력한 {expected or '계정'}과 달라 켜지 않았어요. "
+                "로그인 명령으로 Antigravity를 연 뒤 /logout 하고 원하는 계정으로 다시 로그인하세요.")
+    if code == "identity_duplicate":
+        return (f"{observed}은 다른 Antigravity 계정(기본 계정 포함)이 이미 쓰고 있어요. "
+                "같은 Google 계정을 두 번 등록하면 한도만 나눠 쓰게 되므로 켜지 않았어요.")
+    if code == "identity_unobserved":
+        return "CLI가 어떤 Google 계정으로 로그인했는지 확인하지 못해 켜지 않았어요. agy 버전이 바뀌었을 수 있어요."
+    return f"Antigravity 확인 실패: {code}"
+
+
 @router.post("/{account_id}/antigravity/check", response_model=AccountOut)
 async def antigravity_check(account_id: uuid.UUID, body: AntigravityConfirmIn, _: User, db: Db,
                             request: Request) -> AccountOut:
@@ -884,13 +920,15 @@ async def antigravity_check(account_id: uuid.UUID, body: AntigravityConfirmIn, _
     try:
         if managed.load(a.config_dir).account_id != a.id:
             raise managed.ProfileError("account_mismatch")
-        await asyncio.to_thread(managed.check, a.config_dir, principal=principal, confirm_isolated_login=body.confirm)
+        taken = await _antigravity_taken_principals(db, a.id) if body.confirm else ()
+        await asyncio.to_thread(managed.check, a.config_dir, principal=principal, confirm_isolated_login=body.confirm,
+                                forbidden_principals=taken)
     except (managed.ProfileError, OSError) as exc:
         code = str(exc) if isinstance(exc, managed.ProfileError) else "cli_error"
         record(db, action="account.antigravity_check", target_type="account", target_id=a.id,
                detail={"ok": False, "code": code}, ip=client_ip(request))
         await _commit(db)
-        raise HTTPException(status.HTTP_409_CONFLICT, {"code": code, "message": f"Antigravity 확인 실패: {code}"}) from exc
+        raise HTTPException(status.HTTP_409_CONFLICT, {"code": code, "message": _antigravity_check_message(code, a.config_dir, principal)}) from exc
     record(db, action="account.antigravity_check", target_type="account", target_id=a.id,
            detail={"ok": True, "confirmed": body.confirm}, ip=client_ip(request))
     await _commit(db)

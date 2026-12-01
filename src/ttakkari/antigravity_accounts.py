@@ -9,11 +9,13 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import secrets
 import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +25,8 @@ from ttakkari.security.antigravity_keychain import KeychainError, NativeKeychain
 
 ERROR_CODES = {'setup_required','auth_required','auth_expired','keychain_locked','keychain_mismatch',
                'keychain_unavailable','unsafe_path','invalid_profile','cli_unavailable','cli_error',
-               'network_error','isolation_unverified','usage_limited'}
+               'network_error','isolation_unverified','usage_limited','identity_mismatch','identity_unobserved',
+               'identity_duplicate'}
 SCRUB_ENV = {'SSH_CONNECTION','SSH_CLIENT','SSH_TTY','GEMINI_API_KEY','GOOGLE_API_KEY',
              'GOOGLE_APPLICATION_CREDENTIALS','AGY_ADC_AUTH','AGY_API_KEY',
              'CLOUDSDK_CONFIG','GOOGLE_CLOUD_QUOTA_PROJECT','GOOGLE_CLOUD_LOCATION',
@@ -118,7 +121,8 @@ def status(home: Path | str) -> dict:
     p = load(home)
     data = json.loads(p.manifest.read_text())
     keys = {'auth_state','last_error','last_success_at','cli_version','checked_at',
-            'principal','identity_source','identity_confirmed_at','usage_checked_at'}
+            'principal','identity_source','identity_confirmed_at','usage_checked_at',
+            'observed_principal','observed_auth_method','observed_at'}
     return {k:v for k,v in data.items() if k in keys}
 
 
@@ -266,14 +270,34 @@ def probe_directory(home: Path | str) -> Path:
     return directory
 
 
-def _probe_cli(home: Path | str, env: dict) -> tuple[str, dict]:
+# agy has no identity command; its own diagnostic log names the account it authenticated as.
+# The line format is not a public contract, so a missing line must fail closed (identity_unobserved).
+_AUTH_LOG = re.compile(r'applyAuthResult: email=([^\s,]+@[^\s,]+), authMethod=([A-Za-z_]+)')
+
+
+def _identity_from_log(path: Path) -> tuple[str, str] | None:
+    """Last (email, authMethod) the CLI reported; only that line is read, never a token."""
+    try:
+        with path.open(errors='replace') as f:
+            found = [m.groups() for line in f if (m := _AUTH_LOG.search(line))]
+    except OSError:
+        return None
+    return found[-1] if found else None
+
+
+def _same_principal(a: str | None, b: str | None) -> bool:
+    return bool(a and b) and a.strip().casefold() == b.strip().casefold()
+
+
+def _probe_cli(home: Path | str | None, env: dict, log_file: str = os.devnull) -> tuple[str, dict]:
     from ttakkari.config import get_settings
     binary = get_settings().antigravity_bin
+    cwd = probe_directory(home) if home is not None else None
     try:
-        version = subprocess.run([binary, '--version'], env=env, cwd=probe_directory(home),
+        version = subprocess.run([binary, '--version'], env=env, cwd=cwd,
                                  capture_output=True, timeout=15, text=True, stdin=subprocess.DEVNULL, check=False)
-        result = subprocess.run([binary, '--print', '/usage', '--output-format', 'json', '--log-file', os.devnull],
-                                env=env, cwd=probe_directory(home), capture_output=True, timeout=45,
+        result = subprocess.run([binary, '--print', '/usage', '--output-format', 'json', '--log-file', log_file],
+                                env=env, cwd=cwd, capture_output=True, timeout=45,
                                 text=True, stdin=subprocess.DEVNULL, check=False)
     except FileNotFoundError as exc:
         raise ProfileError('cli_unavailable') from exc
@@ -303,13 +327,33 @@ def _probe_cli(home: Path | str, env: dict) -> tuple[str, dict]:
     return version.stdout.strip()[:64], body
 
 
-def check(home: Path | str, *, principal: str | None = None, confirm_isolated_login: bool = False) -> dict:
+def _observe(home: Path | None, env: dict) -> tuple[str, dict, tuple[str, str] | None]:
+    """Run the /usage probe and report which Google account the CLI itself says it used."""
+    with tempfile.TemporaryDirectory(prefix='ttakkari-agy-identity-') as tmp:
+        log = Path(tmp) / 'probe.log'
+        version, body = _probe_cli(home, env, str(log))
+        return version, body, _identity_from_log(log)
+
+
+def observe_host_identity() -> str | None:
+    """Email the host (default HOME) agy is signed in as, or None when it cannot be observed."""
+    env = os.environ.copy()
+    env['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
+    try:
+        _version, _body, identity = _observe(None, env)
+    except (ProfileError, OSError, subprocess.SubprocessError):
+        return None
+    return identity[0] if identity else None
+
+
+def check(home: Path | str, *, principal: str | None = None, confirm_isolated_login: bool = False,
+          forbidden_principals: tuple[str, ...] = ()) -> dict:
     p = load(home)
     if confirm_isolated_login and (not principal or len(principal) > 254 or any(ord(c) < 32 for c in principal)):
         raise ProfileError('invalid_profile')
     try:
         env = execution_env(p.home, os.environ.copy(), allow_login=True)
-        version, _body = _probe_cli(p.home, env)
+        version, _body, identity = _observe(p.home, env)
     except ProfileError as exc:
         code = str(exc)
         if code not in ERROR_CODES:
@@ -321,22 +365,70 @@ def check(home: Path | str, *, principal: str | None = None, confirm_isolated_lo
             data.update(last_error=code, checked_at=time.time())
             _write(p, data)
         raise
+    now = time.time()
     data = json.loads(p.manifest.read_text())
-    data.update(cli_version=version, usage_checked_at=time.time(), checked_at=time.time(), last_error=None)
+    data.update(cli_version=version, usage_checked_at=now, checked_at=now, last_error=None)
+    observed = identity[0] if identity else None
+    if identity:
+        data.update(observed_principal=observed, observed_auth_method=identity[1], observed_at=now)
+    error = None
     if confirm_isolated_login:
-        data.update(principal=principal, identity_source='user_confirmed_cli_login',
-                    identity_confirmed_at=time.time(), auth_state='ready')
-    elif not data.get('identity_confirmed_at'):
+        # The typed email is only an expectation; readiness needs the CLI's own report to agree.
+        if observed is None:
+            error = 'identity_unobserved'
+        elif not _same_principal(observed, principal):
+            error = 'identity_mismatch'
+        elif any(_same_principal(observed, other) for other in forbidden_principals):
+            error = 'identity_duplicate'
+        else:
+            data.update(principal=observed, identity_source='cli_auth_log',
+                        identity_confirmed_at=now, auth_state='ready')
+    elif data.get('identity_confirmed_at'):
+        if observed is not None and not _same_principal(observed, data.get('principal')):
+            # Someone switched the account inside this profile; never keep routing under the old approval.
+            error = 'identity_mismatch'
+        elif observed is not None and data.get('identity_source') != 'cli_auth_log':
+            data.update(identity_source='cli_auth_log', identity_confirmed_at=now)
+    else:
         data['auth_state'] = 'isolation_unverified'
+    if error:
+        data.update(auth_state=error, last_error=error)
     _write(p, data)
+    if error:
+        raise ProfileError(error)
     return status(p.home)
+
+
+def _login_guidance(current: str | None, expected: str | None) -> str:
+    lines = []
+    if current:
+        lines.append(f'This managed profile already holds a saved sign-in for {current}. '
+                     'Antigravity will open as that account without showing a browser.')
+        if expected and not _same_principal(current, expected):
+            lines.append(f'It is not {expected}. Inside Antigravity type /logout, then sign in again.')
+        else:
+            lines.append('To use a different Google account, type /logout inside Antigravity, then sign in again.')
+    else:
+        lines.append('No saved sign-in in this managed profile. Antigravity will ask you to sign in.')
+    lines.append('When the Google page opens, check the account it shows. A browser already signed in to another '
+                 'Google account can pick that one; if so, open the sign-in link in a browser window '
+                 '(or private window) signed in only to the intended account.')
+    return '\n'.join(lines)
+
+
+def _after_login(current: str | None, expected: str | None) -> str:
+    if not current:
+        return 'Could not observe which account this profile is signed in as. Do not confirm it in Ttakkari yet.'
+    if expected and not _same_principal(current, expected):
+        return f'This profile is signed in as {current}, not {expected}. Ttakkari will refuse to confirm it.'
+    return f'This profile is signed in as {current}. Confirm this exact email in Ttakkari to enable it.'
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Managed Antigravity profile; no Google credential import/export')
     parser.add_argument('command', choices=['setup','login','check','status','disable'])
     parser.add_argument('home', type=Path)
-    parser.add_argument('--principal')
+    parser.add_argument('--principal', help='login: the Google account you intend to sign in; check: the account to confirm')
     parser.add_argument('--confirm-isolated-login', action='store_true')
     args = parser.parse_args(argv)
     try:
@@ -353,14 +445,22 @@ def main(argv: list[str] | None = None) -> int:
             data.update(auth_state='auth_required')
             _write(p, data)
             env = execution_env(p.home, os.environ.copy(), allow_login=True)
-            # Interactive only when explicitly invoked by the human from a terminal.
-            # agy may silently reuse native auth; launching it is not proof of a new login.
-            # Never automatically log out: the CLI can share auth with other local surfaces.
-            print('Check the Google email displayed INSIDE Antigravity, not the shell prompt.\n'
-                  'If it is not the intended account, exit without confirming it in Ttakkari.\n'
-                  'Do not log out of a potentially shared session automatically.', file=sys.stderr, flush=True)
-            return subprocess.call([get_settings().antigravity_bin, '--log-file', os.devnull],
+            # agy reuses a credential already saved in this profile's keychain without any browser step,
+            # so report who that is before opening it instead of letting the user mistake it for a new login.
+            try:
+                _v, _b, identity = _observe(p.home, env)
+            except ProfileError:
+                identity = None
+            print(_login_guidance(identity[0] if identity else None, args.principal), file=sys.stderr, flush=True)
+            # Never automatically log out: only the owner decides to replace this profile's credential.
+            code = subprocess.call([get_settings().antigravity_bin, '--log-file', os.devnull],
                                    cwd=probe_directory(p.home), env=env)
+            try:
+                _v, _b, identity = _observe(p.home, execution_env(p.home, os.environ.copy(), allow_login=True))
+            except ProfileError:
+                identity = None
+            print(_after_login(identity[0] if identity else None, args.principal), file=sys.stderr, flush=True)
+            return code
         elif args.command == 'check':
             check(p.home, principal=args.principal, confirm_isolated_login=args.confirm_isolated_login)
         elif args.command == 'disable':

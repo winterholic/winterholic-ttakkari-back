@@ -533,11 +533,14 @@ async def test_antigravity_check_endpoint_confirms_only_with_user_supplied_ident
     second = (await client.post('/api/accounts', json={'name': 'agy-b', 'engine': 'antigravity'}, headers=auth)).json()
     calls = []
 
-    def fake_check(home, *, principal=None, confirm_isolated_login=False):
+    def fake_check(home, *, principal=None, confirm_isolated_login=False, forbidden_principals=()):
         calls.append((principal, confirm_isolated_login))
+        taken.append(forbidden_principals)
         managed.record_probe(home, success=True)
 
+    taken = []
     monkeypatch.setattr(managed, 'check', fake_check)
+    monkeypatch.setattr(managed, 'observe_host_identity', lambda: 'host@example.test')
     no_identity = await client.post(f"/api/accounts/{second['id']}/antigravity/check",
                                     json={'confirm': True}, headers=auth)
     assert no_identity.status_code == 422 and not calls
@@ -546,9 +549,36 @@ async def test_antigravity_check_endpoint_confirms_only_with_user_supplied_ident
     assert ok.status_code == 200, ok.text
     assert calls == [('b@example.test', True)]
     assert ok.json()['auth_state'] == 'ready' and ok.json()['execution_enabled'] is True
+    # The host default account's signed-in identity cannot be registered again as an extra slot.
+    assert 'host@example.test' in taken[-1]
     host = next(a for a in await _accounts(client, auth) if a["engine"] == "antigravity" and a["config_dir"] is None)
     refused = await client.post(f"/api/accounts/{host['id']}/antigravity/check", json={}, headers=auth)
     assert refused.status_code == 422
+
+
+async def test_antigravity_check_mismatch_names_the_signed_in_account(client, auth, monkeypatch):
+    from ttakkari import antigravity_accounts as managed
+    await client.post('/api/accounts', json={'name': 'agy-a', 'engine': 'antigravity'}, headers=auth)
+    second = (await client.post('/api/accounts', json={'name': 'agy-b', 'engine': 'antigravity'}, headers=auth)).json()
+
+    def mismatch(home, **_kw):
+        import json
+        p = managed.load(home)
+        data = json.loads(p.manifest.read_text())
+        data.update(auth_state='identity_mismatch', last_error='identity_mismatch', observed_principal='host@example.test')
+        p.manifest.write_text(json.dumps(data))
+        raise managed.ProfileError('identity_mismatch')
+
+    monkeypatch.setattr(managed, 'check', mismatch)
+    monkeypatch.setattr(managed, 'observe_host_identity', lambda: None)
+    r = await client.post(f"/api/accounts/{second['id']}/antigravity/check",
+                          json={'principal': 'b@example.test', 'confirm': True}, headers=auth)
+    assert r.status_code == 409
+    detail = r.json()
+    assert detail['code'] == 'identity_mismatch'
+    assert 'host@example.test' in detail['message'] and '/logout' in detail['message']
+    row = next(a for a in await _accounts(client, auth) if a['id'] == second['id'])
+    assert row['auth_state'] == 'identity_mismatch' and row['execution_enabled'] is False
 
 
 async def test_usage_cached_endpoint_never_reads_provider(client, auth, monkeypatch):

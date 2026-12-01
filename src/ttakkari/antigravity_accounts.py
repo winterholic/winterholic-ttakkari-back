@@ -26,6 +26,7 @@ ERROR_CODES = {'setup_required','auth_required','auth_expired','keychain_locked'
                'network_error','isolation_unverified','usage_limited'}
 SCRUB_ENV = {'SSH_CONNECTION','SSH_CLIENT','SSH_TTY','GEMINI_API_KEY','GOOGLE_API_KEY',
              'GOOGLE_APPLICATION_CREDENTIALS','AGY_ADC_AUTH','AGY_API_KEY',
+             'CLOUDSDK_CONFIG','GOOGLE_CLOUD_QUOTA_PROJECT','GOOGLE_CLOUD_LOCATION',
              'XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME','USERPROFILE', 'GEMINI_CLI_HOME'}
 MANIFEST = 'ttakkari-antigravity-profile.json'
 
@@ -180,15 +181,18 @@ def _merge_json(path: Path) -> dict:
 
 
 def _write_safe_settings(p: ManagedProfile):
-    """Paid AI credits stay off in every managed home, independent of any host configuration."""
+    """Managed homes use interactive account auth, never ADC/API-key billing fallback."""
     settings = p.home / '.gemini' / 'antigravity-cli' / 'settings.json'
     config = p.home / '.gemini' / 'config' / 'config.json'
     data = _merge_json(settings)
     data['useG1Credits'] = False
+    # An old Gemini API-key provider selection conflicts with managed OAuth.
+    if data.get('modelProvider') == 'gemini':
+        data.pop('modelProvider')
     _write_json_private(settings, data)
     data = _merge_json(config)
     user = data.get('userSettings')
-    data['userSettings'] = {**(user if isinstance(user, dict) else {}), 'useAiCredits': False}
+    data['userSettings'] = {**(user if isinstance(user, dict) else {}), 'useAiCredits': False, 'enableAdc': False}
     _write_json_private(config, data)
 
 
@@ -350,6 +354,11 @@ def main(argv: list[str] | None = None) -> int:
             _write(p, data)
             env = execution_env(p.home, os.environ.copy(), allow_login=True)
             # Interactive only when explicitly invoked by the human from a terminal.
+            # agy may silently reuse native auth; launching it is not proof of a new login.
+            # Never automatically log out: the CLI can share auth with other local surfaces.
+            print('Check the Google email displayed INSIDE Antigravity, not the shell prompt.\n'
+                  'If it is not the intended account, exit without confirming it in Ttakkari.\n'
+                  'Do not log out of a potentially shared session automatically.', file=sys.stderr, flush=True)
             return subprocess.call([get_settings().antigravity_bin, '--log-file', os.devnull],
                                    cwd=probe_directory(p.home), env=env)
         elif args.command == 'check':

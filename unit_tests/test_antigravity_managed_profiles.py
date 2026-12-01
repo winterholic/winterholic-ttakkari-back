@@ -93,11 +93,14 @@ def test_verified_profile_scrubs_inherited_credentials_and_ssh_mode(tmp_path, mo
     accounts.record_probe(p.home, success=True, cli_version='1.4.0')
     env = accounts.execution_env(p.home, {'HOME':'/host','SSH_CONNECTION':'fake',
         'SSH_CLIENT':'fake','GEMINI_API_KEY':'test-secret','AGY_ADC_AUTH':'true',
-        'GOOGLE_APPLICATION_CREDENTIALS':'/host/adc.json','PATH':'/bin'}, vault=vault)
+        'GOOGLE_APPLICATION_CREDENTIALS':'/host/adc.json',
+        'CLOUDSDK_CONFIG':'/host/gcloud','GOOGLE_CLOUD_QUOTA_PROJECT':'host-project',
+        'GOOGLE_CLOUD_LOCATION':'global','PATH':'/bin'}, vault=vault)
     assert env['HOME'] == str(p.home)
     assert env['PATH'] == '/bin'
     assert all(key not in env for key in ['SSH_CONNECTION','SSH_CLIENT','GEMINI_API_KEY',
-                                         'AGY_ADC_AUTH','GOOGLE_APPLICATION_CREDENTIALS'])
+                                         'AGY_ADC_AUTH','GOOGLE_APPLICATION_CREDENTIALS',
+                                         'CLOUDSDK_CONFIG','GOOGLE_CLOUD_QUOTA_PROJECT','GOOGLE_CLOUD_LOCATION'])
 
 
 def test_keychain_namespace_mismatch_is_a_hard_failure(tmp_path, monkeypatch):
@@ -239,6 +242,7 @@ def test_new_managed_settings_disable_paid_credits_without_host_config(tmp_path,
     config = p.home / '.gemini/config/config.json'
     assert json.loads(settings.read_text())['useG1Credits'] is False
     assert json.loads(config.read_text())['userSettings']['useAiCredits'] is False
+    assert json.loads(config.read_text())['userSettings']['enableAdc'] is False
     assert settings.stat().st_mode & 0o777 == 0o600
 
 
@@ -358,11 +362,17 @@ def test_execution_env_reasserts_paid_credits_off(tmp_path, monkeypatch):
     settings = p.home / '.gemini/antigravity-cli/settings.json'
     (p.home / '.gemini').mkdir(mode=0o700)
     settings.parent.mkdir(mode=0o700)
-    settings.write_text('{"useG1Credits": true, "colorScheme": "dark"}')
+    settings.write_text('{"useG1Credits": true, "colorScheme": "dark", "modelProvider": "gemini"}')
+    config = p.home / '.gemini/config/config.json'
+    config.parent.mkdir(mode=0o700)
+    config.write_text('{"userSettings":{"enableAdc":true,"useAiCredits":true,"keep":42}}')
     env = accounts.execution_env(p.home, {'GEMINI_API_KEY': 'x', 'PATH': '/bin'}, vault=vault)
     assert env['HOME'] == str(p.home) and 'GEMINI_API_KEY' not in env
     data = json.loads(settings.read_text())
     assert data['useG1Credits'] is False and data['colorScheme'] == 'dark'
+    assert 'modelProvider' not in data
+    assert json.loads(config.read_text())['userSettings'] == {
+        'enableAdc': False, 'useAiCredits': False, 'keep': 42}
 
 
 def test_prepare_creates_private_preferences_so_default_keychain_persists(tmp_path, monkeypatch):

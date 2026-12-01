@@ -1,0 +1,7 @@
+# Antigravity managed account login hardening (2026-12-01)
+
+Reported on CLI 1.5.21: a managed login showed the same email as the host shell prompt. The prompt is not proof of the CLI's identity or authentication source. The deployment commit used isolated HOME and native file keychains, but inherited CLOUDSDK_CONFIG and did not explicitly disable the persisted enableAdc setting.
+
+This patch removes inherited Cloud SDK authentication selectors for managed profiles, disables persisted ADC and Gemini API-key provider selection, preserves unrelated settings, and adds a login warning. It does not modify the default account, invoke logout, extract tokens, or claim that native authentication is fully isolated. The provider documents shared local authentication and silent keyring sign-in; see https://antigravity.google/docs/install?tab=cli . A successful /usage probe is not an independent principal check.
+
+Mac acceptance: check a new managed login's displayed principal against the intended Google account; do not approve a mismatch. Compare existing host account login before and after without reading or deleting secrets. If the CLI still silently selects the host identity, record CLI version and redacted error/state; treat managed authentication isolation as unverified. Test native login only on the Mac with authorized accounts. Automated tests exercise settings and environment, not native keychain separation.

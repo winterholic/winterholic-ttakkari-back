@@ -708,6 +708,15 @@ def claimed_shas(sentence: str) -> list[str]:
     return found
 
 
+def _count(value: Any) -> int | None:
+    """저장된 관측의 테스트 통과 건수. 예전 scrub 이 `passed` 를 "[REDACTED]" 로 바꿔 저장했으므로 숫자가 아니면 건수 없음."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return int(value) if isinstance(value, str) and value.isdigit() else None
+
+
 def _sha_observed(sha: str, shas: set[str]) -> bool:
     return any(s.startswith(sha) or sha.startswith(s) for s in shas if min(len(s), len(sha)) >= 7)
 
@@ -785,15 +794,15 @@ async def check_claims(text: str, pool: dict[str, Any], roots: list[Path], *,
             else:
                 scope = family_tests or decided
                 last = scope[-1]
-                allowed = {t["passed"] for t in scope if t["outcome"] == "passed" and t.get("passed") is not None}
-                same_run = [t for t in scope if t["run_id"] == last["run_id"] and t["outcome"] == "passed"
-                            and t.get("passed") is not None]
+                allowed = {n for t in scope if t["outcome"] == "passed" and (n := _count(t.get("passed"))) is not None}
+                same_run = [n for t in scope if t["run_id"] == last["run_id"] and t["outcome"] == "passed"
+                            and (n := _count(t.get("passed"))) is not None]
                 if same_run:
-                    allowed.add(sum(t["passed"] for t in same_run))
+                    allowed.add(sum(same_run))
                 latest: dict[str, int] = {}  # 대상별 가장 최근 통과 건수의 합: 파일을 나눠 돌린 결과를 합쳐 보고한 경우
                 for t in scope:
-                    if t["outcome"] == "passed" and t.get("passed") is not None:
-                        latest[t["target"]] = t["passed"]
+                    if t["outcome"] == "passed" and (n := _count(t.get("passed"))) is not None:
+                        latest[t["target"]] = n
                     elif t["outcome"] == "failed":
                         latest.pop(t["target"], None)
                 if latest:

@@ -11,9 +11,9 @@ MASK = "[REDACTED]"
 MAX_SCRUB_CHARS = 200_000
 _SECRET_ENV_NAME = re.compile(r"secret|token|passw|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie|jwt", re.IGNORECASE)
 
-# 키 이름 조각. `tokens`·`token_count`·`author` 같은 오탐은 뒤쪽 lookahead 로 뺀다.
+# 키 이름 조각. `tokens`·`token_count`·`author`·`passed`(테스트 통과 건수) 같은 오탐은 lookahead 로 뺀다.
 _KEY = (
-    r"[\w.\-]{0,60}(?:pass(?:word|wd)?|pwd|secret|token(?!s\b|_count|_limit|_usage|_budget)|api[_-]?key|apikey|access[_-]?key|"
+    r"[\w.\-]{0,60}(?:pass(?!ed|ing)(?:word|wd)?|pwd|secret|token(?!s\b|_count|_limit|_usage|_budget)|api[_-]?key|apikey|access[_-]?key|"
     r"private[_-]?key|credential|cookie|session[_-]?id|jwt|signature|auth(?!or)|refresh)[\w.\-]{0,60}"
 )
 

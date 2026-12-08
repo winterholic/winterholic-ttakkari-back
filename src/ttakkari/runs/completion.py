@@ -174,11 +174,13 @@ async def cross_check(db: AsyncSession, sess: ChatSession, run: Run, info: dict[
     - 이전 Run·같은 부모의 다른 작업자 기록은 재사용한다. 관측할 기록이 없거나 환경상 못 맞추는 주장은 거부하지 않고
       info["evidence"]["unverified"] 로 남긴다. 코드 변경 없는 분석·조사 보고도 위치·내용이 있으면 그대로 통과한다.
     - 이 함수의 오류는 Run 종료를 막지 않는다(savepoint 로 격리)."""
+    run_id = run.id  # 롤백이 run 을 만료시키므로 예외 처리에서 속성을 읽으면 async 밖 lazy load(MissingGreenlet)가 된다.
     try:
         async with db.begin_nested():
             return await _cross_check(db, sess, run, info)
     except Exception:  # 보조 검사라 Run 종료·보고가 항상 우선이다.
-        log.exception("completion cross-check failed for run %s; report kept without evidence check", run.id)
+        log.exception("completion cross-check failed for run %s; report kept without evidence check", run_id)
+        await db.refresh(run)  # 이후 closure_run·보고가 만료된 속성을 읽는다.
         return info
 
 

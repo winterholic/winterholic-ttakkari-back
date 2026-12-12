@@ -535,3 +535,81 @@ async def test_replay_shared_sdk_cause_legacy_vs_adaptive(client, auth, make_dir
     assert "deployment" in await final_plan(adaptive_pid)
     notes = (await call(client, h, "list_notes", project_id=adaptive_pid))["notes"]
     assert all(any(new[title] in n["body"] for n in notes) for title in ["SDK gap A", "SDK gap B"])
+
+
+async def test_task_receipt_is_built_once_before_commit(client, auth, make_dir, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from ttakkari.pms import service as svc
+
+    h = await agent(client, auth, make_dir)
+    pid = (await call(client, h, "create_project", data={"name": "receipt order"}))["id"]
+    parent = (await call(client, h, "create_task", project_id=pid, data={"title": "parent"}))["task"]
+    child = (await call(client, h, "create_task", project_id=pid,
+                        data={"title": "child", "parent_id": parent["id"]}))["task"]
+    events = []
+    real_commit = AsyncSession.commit
+    real_tree = svc.tree
+    real_summary = svc.write_summary
+
+    async def commit(db):
+        events.append("commit")
+        await real_commit(db)
+
+    async def tree(db, project_id):
+        if str(project_id) == pid:
+            events.append("tree")
+        return await real_tree(db, project_id)
+
+    def summary(*args, **kwargs):
+        events.append("summary")
+        return real_summary(*args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "commit", commit)
+    monkeypatch.setattr(svc, "tree", tree)
+    monkeypatch.setattr(svc, "write_summary", summary)
+    updated = await call(client, h, "update_task", item_id=child["id"], data={"progress": 60})
+    assert events == ["tree", "summary", "commit"], events
+    assert updated["task"]["progress"] == 60
+    assert updated["ancestors"][0]["id"] == parent["id"]
+    assert "tasks" not in updated
+
+    events.clear()
+    deleted = await call(client, h, "delete_task", item_id=child["id"],
+                         data={"retirement_reason": "Superseded partial implementation"})
+    assert events == ["tree", "summary", "commit"], events
+    assert deleted["removed"] == 1 and deleted["deleted_id"] == child["id"]
+    assert deleted["ancestors"][0]["id"] == parent["id"]
+    assert deleted["ancestors"][0]["status"] == "todo"
+    assert deleted["ancestors"][0]["progress"] == 0
+    assert deleted["project"]["counts"]["done"] == 0
+
+
+async def test_concurrent_adaptive_writes_only_one_revision_wins(client, auth, make_dir):
+    import asyncio
+
+    first = await agent(client, auth, make_dir)
+    second = await agent(client, auth, make_dir)
+    pid = (await call(client, first, "create_project", data={"name": "concurrent replan"}))["id"]
+
+    async def task(title):
+        return (await call(client, first, "create_task", project_id=pid, data={"title": title}))["task"]["id"]
+
+    a, b, replacement = [await task(title) for title in ("old a", "old b", "shared implementation")]
+    rev = (await call(client, first, "plan_snapshot", project_id=pid))["revision"]
+
+    async def revise(headers, ident):
+        return await client.post("/api/agent/pms", headers=headers, json={
+            "operation": "revise_plan", "project_id": pid, "data": {
+                "revision": rev, "reason": "Replace overlapping work", "retire_ids": [ident],
+                "replacement_id": replacement,
+            }})
+
+    results = await asyncio.wait_for(asyncio.gather(revise(first, a), revise(second, b)), timeout=15)
+    assert sorted(r.status_code for r in results) == [200, 409]
+    current = await call(client, first, "plan_snapshot", project_id=pid)
+    assert current["task_total"] == 2
+    tasks = (await call(client, first, "list_tasks", project_id=pid))["tasks"]
+    assert replacement in {t["id"] for t in tasks}
+    assert len({a, b} & {t["id"] for t in tasks}) == 1
+    history = (await client.get(f"/api/pms/projects/{pid}/dashboard?include_context=true", headers=auth)).json()["plan_history"]
+    assert len(history["entries"]) == 1

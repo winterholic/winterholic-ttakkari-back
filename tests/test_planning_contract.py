@@ -775,3 +775,65 @@ async def test_project_context_preserves_goal_identity_and_observed_run_status(c
     legacy = await client.post("/api/agent/pms", headers=h,
                                json={"operation": "dashboard", "project_id": project["id"]})
     assert legacy.status_code == 200 and "context" not in legacy.json()
+
+
+async def test_scoped_goal_completion_does_not_complete_the_project(client, auth, make_dir):
+    _, h = await lead(client, auth, make_dir)
+    project = (await client.post("/api/pms/projects", headers=auth,
+                                json={"name": "Long-lived project", "phases": ["Current", "Later"]})).json()
+    pid = project["id"]
+    tasks = (await client.get(f"/api/pms/projects/{pid}/tasks", headers=auth)).json()["tasks"]
+    snap = (await client.post("/api/agent/pms", headers=h,
+                              json={"operation": "plan_snapshot", "project_id": pid})).json()
+    value = state()
+    value["pms_project_id"] = pid
+    for req in value["requirements"]:
+        req.update(status="done", evidence="integration receipt: pass")
+    value.update(status="complete", next_action="")
+    payload = {"operation": "checkpoint", "revision": 0, "state": value}
+    assert (await client.post("/api/orchestrator/work", headers=h, json=payload)).status_code == 422
+    receipt = {"revision": snap["revision"], "remaining": [
+        {"task_ids": [tasks[0]["id"]], "kind": "covered", "reason": "Covered by integration requirement",
+         "requirement_ids": ["B"]},
+        {"task_ids": [tasks[1]["id"]], "kind": "outside_goal", "reason": "Separate later project milestone"}]}
+    for broken, code in [
+        ({**receipt, "revision": "0" * 64}, 409),
+        ({**receipt, "remaining": receipt["remaining"][:1]}, 422),
+        ({**receipt, "remaining": [{**receipt["remaining"][0], "requirement_ids": ["missing"]},
+                                  receipt["remaining"][1]]}, 422),
+    ]:
+        response = await client.post("/api/orchestrator/work", headers=h,
+                                     json={**payload, "pms_completion": broken})
+        assert response.status_code == code, response.text
+    response = await client.post("/api/orchestrator/work", headers=h,
+                                 json={**payload, "pms_completion": receipt})
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["state"]["status"] == "complete"
+    assert saved["pms_completion_receipt"]["remaining_count"] == 2
+    assert saved["pms_completion_receipt"]["project_id"] == pid
+    assert (await client.get(f"/api/pms/projects/{pid}/tasks", headers=auth)).json()["tasks"] == tasks
+    project = (await client.get(f"/api/pms/projects/{pid}", headers=auth)).json()
+    assert project["status"] != "done"
+    assert (await client.patch(f"/api/pms/projects/{pid}", headers=auth,
+                               json={"status": "done"})).status_code == 422
+    context = (await client.get(f"/api/pms/projects/{pid}/dashboard?include_context=true",
+                                headers=auth)).json()["context"]
+    assert context["goals"][0]["pms_completion_receipt"]["remaining_count"] == 2
+
+
+async def test_scoped_completion_does_not_bypass_pending_requirements(client, auth, make_dir):
+    _, h = await lead(client, auth, make_dir)
+    project = (await client.post("/api/pms/projects", headers=auth,
+                                json={"name": "Pending", "phases": ["Required work"]})).json()
+    pid = project["id"]
+    task = (await client.get(f"/api/pms/projects/{pid}/tasks", headers=auth)).json()["tasks"][0]
+    snap = (await client.post("/api/agent/pms", headers=h,
+                              json={"operation": "plan_snapshot", "project_id": pid})).json()
+    value = state()
+    value.update(pms_project_id=pid, status="complete", next_action="")
+    response = await client.post("/api/orchestrator/work", headers=h, json={
+        "operation": "checkpoint", "revision": 0, "state": value,
+        "pms_completion": {"revision": snap["revision"], "remaining": [
+            {"task_ids": [task["id"]], "kind": "outside_goal", "reason": "Claimed unrelated work"}]}})
+    assert response.status_code == 422, response.text

@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ttakkari.audit import record
 from ttakkari.models import AppSetting, AuditLog, PmsNote, PmsProject, PmsTask, utcnow
 from ttakkari.pms import service as svc
+from ttakkari.pms.graph_validation import InvalidGraph, validate_graph
 
 
 class PlanRevisionIn(BaseModel):
@@ -144,10 +145,10 @@ async def revise(db: AsyncSession, pid: uuid.UUID, body: PlanRevisionIn, actor: 
             rewired.append({"id": str(task.id), "before": old, "after": proposed})
             task.predecessors = proposed
 
-    for task in remaining:
-        if any(str(ref) in gone_str for ref in task.predecessors):
-            raise svc.bad("제외된 작업을 참조해요.", "bad_revision")
-        svc.clean_predecessors(task, [uuid.UUID(str(ref)) for ref in task.predecessors], remaining)
+    try:
+        validate_graph({str(task.id): list(map(str, task.predecessors)) for task in remaining})
+    except InvalidGraph as exc:
+        raise svc.bad("선행관계가 유효하지 않아요: " + str(exc), "bad_predecessor") from exc
 
     parents = {nodes[i].task.parent_id for i in gone}
     for parent in parents:

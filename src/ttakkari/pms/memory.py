@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ttakkari.audit import record
 from ttakkari.models import AppSetting, PmsProject, utcnow
 from ttakkari.pms import adaptive
+from ttakkari.pms.source_state import merge_source_index, source_signals
 
 MAX_HISTORY = 80
 MAX_BATCH = 12
@@ -50,38 +51,16 @@ def key(pid: uuid.UUID) -> str:
     return f"pms-context:{pid}"
 
 
-def source_signals(entries: list[dict[str, Any]], plan_revision: str) -> list[dict[str, Any]]:
-    latest: dict[str, dict] = {}
-    reviewed: dict[str, dict] = {}
-    for entry in entries:
-        if entry["kind"] != "source_revision":
-            continue
-        source = entry["source"]
-        latest[source] = entry
-        if entry["reviewed"]:
-            reviewed[source] = entry
-    result = []
-    for source, current in latest.items():
-        baseline = reviewed.get(source)
-        # A changed SHA is a candidate for review, not proof of a relevant code change.
-        if baseline is None:
-            health = "unreviewed"
-        elif baseline["commit"] != current["commit"]:
-            health = "revision_changed"
-        elif baseline["plan_revision"] != plan_revision:
-            health = "plan_changed"
-        else:
-            health = "matches"
-        result.append({"source": source, "health": health, "commit": current["commit"],
-                       "reported_at": current["recorded_at"],
-                       "reviewed_commit": baseline["commit"] if baseline else None,
-                       "reviewed_at": baseline["recorded_at"] if baseline else None})
-    return sorted(result, key=lambda x: (x["reported_at"], x["source"]), reverse=True)
-
-
 async def _load(db: AsyncSession, pid: uuid.UUID) -> dict:
     row = await db.get(AppSetting, key(pid), populate_existing=True)
-    return dict(row.value) if row else {"entries": [], "total": 0}
+    value = dict(row.value) if row else {"entries": [], "total": 0}
+    if "source_index" not in value:
+        # Legacy storage can recover only observations still in its feed.
+        index, truncated = merge_source_index([], value["entries"],
+            truncated=value["total"] > len(value["entries"]))
+        value["source_index"] = index
+        value["source_index_truncated"] = truncated
+    return value
 
 
 async def view(db: AsyncSession, project: PmsProject, *, limit: int = 12, offset: int = 0,
@@ -92,10 +71,11 @@ async def view(db: AsyncSession, project: PmsProject, *, limit: int = 12, offset
     entries = stored["entries"]
     newest = list(reversed(entries))
     page = newest[offset:offset + limit]
-    sources = source_signals(entries, plan_revision)
+    sources = source_signals(stored["source_index"], plan_revision)
     result = {"entries": page, "retained": len(entries), "total": stored["total"],
               "history_truncated": stored["total"] > len(entries),
-              "next_offset": None, "sources": sources[:8], "source_total": len(sources)}
+              "next_offset": None, "sources": sources[:8], "source_total": len(sources),
+              "source_index_truncated": stored["source_index_truncated"]}
     # Preserve complete entries and usable pagination rather than trimming fields.
     while len(page) > 1 and len(json.dumps(result, ensure_ascii=False)) > 12_000:
         page.pop()
@@ -110,8 +90,11 @@ async def append(db: AsyncSession, pid: uuid.UUID, batch: ContextBatch, sid: uui
     now = utcnow().isoformat()
     added = [{**entry.model_dump(mode="json"), "id": str(uuid.uuid4()), "session_id": str(sid),
               "recorded_at": now, "plan_revision": plan_revision} for entry in batch.entries]
+    index, truncated = merge_source_index(stored["source_index"], added,
+                                          truncated=stored["source_index_truncated"])
     value = {"entries": (stored["entries"] + added)[-MAX_HISTORY:],
-             "total": stored["total"] + len(added)}
+             "total": stored["total"] + len(added),
+             "source_index": index, "source_index_truncated": truncated}
     row = await db.get(AppSetting, key(pid))
     if row is None:
         db.add(AppSetting(key=key(pid), value=value))

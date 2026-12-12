@@ -355,3 +355,80 @@ async def test_reasoned_retirement_preserves_note_and_does_not_fake_completion(c
     rejected = await client.post("/api/agent/pms", headers=h, json={**request, "item_id": b["id"]})
     assert rejected.status_code == 422
     assert len((await call(client, h, "list_tasks", project_id=pid))["tasks"]) == 1
+
+
+async def test_adaptive_plan_review_and_atomic_consolidation(client, auth, make_dir):
+    h = await agent(client, auth, make_dir)
+    pid = (await call(client, h, "create_project", data={"name": "adaptive plan"}))["id"]
+
+    async def add(title, predecessors=()):
+        return (await call(client, h, "create_task", project_id=pid,
+                           data={"title": title, "predecessors": list(predecessors)}))["task"]["id"]
+
+    prereq = await add("shared prerequisite")
+    a = await add("old A", [prereq])
+    b = await add("old B", [a])
+    replacement = await add("shared fix")
+    downstream = await add("integration", [b])
+    snap = await call(client, h, "plan_snapshot", project_id=pid)
+    assert snap["health"] == "unreviewed"
+    review = await call(client, h, "revise_plan", project_id=pid,
+                        data={"revision": snap["revision"], "reason": "inspected current code"})
+    assert review["health"] == "reviewed"
+    assert review["revision"] == snap["revision"]
+
+    await call(client, h, "update_task", item_id=a, data={"progress": 25})
+    progress = await call(client, h, "plan_snapshot", project_id=pid)
+    assert progress["health"] == "reviewed"
+    assert progress["plan_revision"] == snap["plan_revision"]
+    assert progress["revision"] != snap["revision"]
+    body = {"revision": snap["revision"], "reason": "common cause", "retire_ids": [a, b],
+            "replacement_id": replacement, "evidence": "shared implementation path"}
+    response = await client.post("/api/agent/pms", headers=h,
+                                 json={"operation": "revise_plan", "project_id": pid, "data": body})
+    assert response.status_code == 409
+    assert len((await call(client, h, "list_tasks", project_id=pid))["tasks"]) == 5
+
+    changed = await call(client, h, "revise_plan", project_id=pid,
+                         data={**body, "revision": progress["revision"]})
+    assert changed["health"] == "reviewed" and changed["task_total"] == 3
+    tasks = {t["id"]: t for t in (await call(client, h, "list_tasks", project_id=pid,
+                                            data={"compact": False}))["tasks"]}
+    assert set(tasks) == {prereq, replacement, downstream}
+    assert tasks[replacement]["predecessors"] == [prereq]
+    assert tasks[downstream]["predecessors"] == [replacement]
+    assert tasks[replacement]["status"] == "todo"
+    notes = (await call(client, h, "list_notes", project_id=pid))["notes"]
+    assert len(notes) == 3
+    assert set(changed["last_review"]["note_ids"]) == {n["id"] for n in notes}
+
+    await call(client, h, "update_task", item_id=replacement, data={"title": "changed strategy"})
+    latest = await call(client, h, "plan_snapshot", project_id=pid)
+    assert latest["health"] == "changed" and latest["plan_revision"] != changed["plan_revision"]
+    dashboard = await client.get(f"/api/pms/projects/{pid}/dashboard?include_context=true", headers=auth)
+    assert dashboard.status_code == 200, dashboard.text
+    assert dashboard.json()["plan"]["health"] == "changed"
+
+
+async def test_adaptive_plan_rejects_cycles_and_preserves_done_work(client, auth, make_dir):
+    h = await agent(client, auth, make_dir)
+    pid = (await call(client, h, "create_project", data={"name": "cyclic"}))["id"]
+
+    async def add(title, **fields):
+        return (await call(client, h, "create_task", project_id=pid,
+                           data={"title": title, **fields}))["task"]["id"]
+
+    old = await add("old")
+    middle = await add("middle", predecessors=[old])
+    replacement = await add("replacement", predecessors=[middle])
+    done = await add("done", status="done")
+    snapshot = await call(client, h, "plan_snapshot", project_id=pid)
+    for retire in ([old], [done]):
+        response = await client.post("/api/agent/pms", headers=h, json={
+            "operation": "revise_plan", "project_id": pid,
+            "data": {"revision": snapshot["revision"], "reason": "replace",
+                     "retire_ids": retire, "replacement_id": replacement}})
+        assert response.status_code == 422, response.text
+    assert (await call(client, h, "plan_snapshot", project_id=pid)) == snapshot
+    assert not (await call(client, h, "list_notes", project_id=pid))["notes"]
+    assert len((await call(client, h, "list_tasks", project_id=pid))["tasks"]) == 4

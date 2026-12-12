@@ -225,9 +225,16 @@ async def delete_project(pid: uuid.UUID, _: User, db: Db, request: Request) -> N
 
 
 @router.get("/projects/{pid}/dashboard")
-async def project_dashboard(pid: uuid.UUID, _: User, db: Db, today: date | None = None) -> dict[str, Any]:
-    """today 는 테스트·미리보기용. 비우면 한국 시간 오늘."""
-    return await svc.dashboard(db, await _project(db, pid), today)
+async def project_dashboard(pid: uuid.UUID, _: User, db: Db, today: date | None = None,
+                            include_context: bool = False) -> dict[str, Any]:
+    """today 는 테스트·미리보기용. 프로젝트 맥락은 소유자 화면의 선택적 읽기 모델이다."""
+    result = await svc.dashboard(db, await _project(db, pid), today)
+    if include_context:
+        if _ != "owner":
+            raise HTTPException(403, "소유자 전용 프로젝트 맥락입니다.")
+        from ttakkari.pms.context import project_context
+        result["context"] = await project_context(db, pid)
+    return result
 
 
 # ---- 작업(WBS · 칸반)

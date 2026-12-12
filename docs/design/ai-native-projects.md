@@ -19,7 +19,8 @@ ADR 0012는 인간 협업용 작업 트리와 기간 가중 rollup을 채택했�
 
 ## 다음 구현 단위
 
-- [ ] 실제 작업 이력/저장소 표본을 읽어 잘못된 초기 분해, 중복 원인, 누락 요구, 정체 계획의 사례를 평가 세트로 만든다.
+- [x] [실제 PMS readback 2건 감사](../../reports/ai-native-projects/historical-pms-review.md): 플랫폼 V2의 독립 Gate A/B 재계획과 collector의 진행/선행 상태 불일치를 P02/P04/P05 평가 변형으로 연결. 34개 노드(33개 말단), 진행/완료 말단의 직접 선행 상태 불일치 5건. 시점이 다른 과거 기록이며 실제 누락·중복 구현·stale 기간의 확증은 아님.
+- [ ] 원본 요청과 실제 코드/Run receipts가 모두 있는 paired fixture로 누락 요구 및 중복 구현의 인과 검증.
 - [x] manage_work의 명시적 pms_project_id를 활용해 소유자 대시보드에 세션별 현재 목표·전략·요구/증거·다음 행동·결정·검증·재계획 사유와 실제 DB Run 상태/시각을 연결했다. 원본 요청은 Run ID만 제공한다. 연결되지 않은 세션과 과거 목표 이력은 자동 추정하지 않는다. 최대 최근 기획 12개, 기획당 Run 12개(대기·실행 우선), 잘림 여부 명시. 프론트 개요에 연결했으며 구 서버 응답도 지원한다.
 - [ ] 원본 요청 내용의 별도 조회, 확인된 사실/가설의 구분, 과거 목표 이력 및 대규모 프로젝트 페이지 탐색은 후속 구현.
 - [x] 프로젝트 단위 구조 revision과 쓰기 revision 분리, 선택적 검토 기록 및 변경 신호. 단순 진척 변경으로 구조 검토를 무효화하지 않는다. 기존 manage_pms의 plan_snapshot/revise_plan으로 최대 30개 미완료 말단을 기존 대체 말단에 원자적으로 통합하며 원본과 선행관계 변경을 메모로 보존한다. 기존 사용자/에이전트 작업 쓰기는 프로젝트 행 잠금으로 직렬화한다. 프론트 개요에 검토 상태·시각·근거를 표시한다.
@@ -68,6 +69,14 @@ ADR 0012는 인간 협업용 작업 트리와 기간 가중 rollup을 채택했�
 - Run 표시는 연결된 세션/직속 작업자의 서버 기록임을 명시한다. 같은 세션의 이전 목표 Run도 포함될 수 있으므로 현재 목표 실행의 정확한 귀속으로 해석하지 않는다.
 - GitHub에서 받은 graph_validation.py 및 test_pms_graph_validation.py와 독립 Python 환경의 파일 blob SHA가 각각 c52cf425da9974886d11dea599b872b586afc9c9 / 97fffc23895754713d14fd5a98b7510ac400e44f로 일치함을 확인하고 pytest를 실행했다: 2 passed in 0.09s. 전체 앱 fixture/DB 통합 검증은 아니다.
 - 현재 Python 환경에 PostgreSQL, asyncpg, 전체 private checkout이 없고 backend Actions 실행도 관측되지 않았다. Mac의 격리 worktree에서 gate 및 변경 테스트를 실행해야 한다. PR은 draft 유지. 실제 모델 A/B와 운영 측정은 여전히 미실행.
+
+## 9차 안정화 상태
+
+- 기존 쓰기 경로의 project lock을 유지한 채 create/update/move/delete 응답을 commit 전에 확정한다. agent는 전체 REST 트리 직렬화와 commit 이후 재조회 대신 같은 트리에서 compact receipt를 직접 생성한다. move/delete 이전 parent도 잠금 이후 캡처한다. 기존 orchestration 전용 작업 생성 응답도 commit 전에 구성한다.
+- 사유가 있는 마지막 말단 제외 시 부모가 다시 말단으로 노출되면 제외된 작업의 진척을 승계하지 않고 todo/0으로 정리한다. 사유 없는 legacy delete 계약은 그대로다.
+- 새 회귀 테스트: compact receipt 1회 생성 및 commit 순서, 마지막 자식 retirement 후 parent 진척, 동시 두 revision write 중 200/409 및 감사 이력 1건. 작성 완료, PostgreSQL 실행 미확인.
+- frontend head c18269c quality CI success (48954139432); browser CI in_progress (48954139439). 기존 브라우저 실패는 /tasks 320px overflow이며 수정한 최종 head의 browser 결과는 아직 확정되지 않았다. main 병합/배포 없음.
+- backend gate 및 실제 모델 A/B는 계속 미실행. PR head 변경으로 이전 검증 결과를 새 head 통과로 간주하지 않는다.
 
 ## 통합 및 검증
 

@@ -82,6 +82,7 @@ async def project_context(db: AsyncSession, project_id: uuid.UUID) -> dict[str, 
             "decisions": state.get("decisions", []),
             "validation": state.get("validation", []),
             "original_request_run_id": original.get("run_id"),
+            "pms_completion_receipt": value.get("pms_completion_receipt"),
             "runs": runs, "runs_truncated": len(result) > MAX_RUNS,
         })
     return {"goals": goals, "goal_total": len(ids),

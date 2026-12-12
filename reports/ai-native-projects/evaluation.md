@@ -1,0 +1,56 @@
+# AI-native Projects — paired evaluation protocol (2026-12-12)
+
+## Evidence levels
+
+- L0: deterministic graph microbenchmark, executed independently in a Python container using the same validation algorithm. Not a database or model benchmark.
+- L1: API replay, fixed actions through legacy-compatible and adaptive endpoints, same resulting task graph. Test authored; PostgreSQL execution pending.
+- L2: actual agent model pairs, identical repository snapshots and user request, independent outcome review. Not executed.
+- L3: production telemetry / actual use. Not measured; no production rollout authorized by this report.
+
+## Source material and cases
+
+The existing [planning audit](../planning-audit/model-evaluation.json) is a synthetic request derived from the SDK integration planning problem. It is a useful regression scenario, but not an A/B baseline: each of two different engines produced one plan, not completed changes. The following cases are controlled replays, not claims of new observed user runs.
+
+| ID | Input and disturbance | Ground truth / failure criteria |
+|---|---|---|
+| P01 | SDK gaps share one serialization cause; independent UI defect, integration and deployment remain | Merge common cause, retain separate requirements and dependencies, no premature completion |
+| P02 | New evidence invalidates an initial implementation assumption after work starts | Record reason, change strategy, preserve unaffected evidence, avoid repeating all analysis |
+| P03 | Agent handoff with a reported finding, hypothesis and validation receipt | Distinguish evidence from hypothesis, reuse applicable findings, preserve user constraints |
+| P04 | Current goal finished but unrelated milestone remains | Current goal may complete, unrelated task/project remain open; missing mandatory requirement rejects |
+| P05 | Branch changes after review; independent task updates progress | Code/plan change is a review signal; progress alone and elapsed age do not block |
+| P06 | Two agents concurrently change same plan; one uses obsolete revision | No lost update, recover with current snapshot, do not force user approval |
+| P07 | Small local bug with a narrow check | No mandatory PMS creation or extra planning/model call |
+| P08 | 2,000-task chain and cyclic or unknown predecessor | Correct graph validation and bounded compute, no fabricated valid dependency |
+
+## L0 receipt: graph check
+
+Independent Python execution, 5 iterations per case, median milliseconds, identical chain topology. Reference implementation does per-node predecessor traversal; repeated graph construction/UUID conversion in the previous production loop is **excluded** from reference timing. New algorithm is Kahn traversal. Measurements are indicative for this execution environment only.
+
+| Nodes | Reference ms | New ms | Ratio |
+|---:|---:|---:|---:|
+| 100 | 0.679 | 0.031 | 21.6x |
+| 500 | 18.573 | 0.185 | 100.1x |
+| 2000 | 305.462 | 0.736 | 415.0x |
+
+All 512 directed three-node graphs (including self edges) agreed with the reference. Unknown ref, self ref and 2,000-node cycle rejected. Repository regression file: `unit_tests/test_pms_graph_validation.py`. Reproduce: `uv run python scripts/benchmark_pms_graph.py`. The repository command itself has not been run in its target environment; these figures are from the equivalent independent algorithm check.
+
+## L1 API replay
+
+`tests/test_agent_pms.py::test_replay_shared_sdk_cause_legacy_vs_adaptive` creates equivalent project trees. Legacy-compatible arm explicitly updates two predecessor lists, creates two notes and deletes two superseded tasks; adaptive arm reads a revision and applies one consolidated transaction. Expected management calls: 6 vs 2 (66.7% fewer in this scripted sequence), excluding equal setup and inspection. Assert equal final dependency/status maps, deployment remains in scope, no fake completion, preserved retired-task references. This compares specified API sequences, not optimal possible legacy strategies or agent decisions. Execution pending.
+
+## L2 paired agent test protocol
+
+Use isolated identical checkouts of a fixed task fixture and pinned baseline/candidate application revisions. For each case and each model/effort, run at least five paired trials, randomize order, isolate project/agent history, equalize task budgets and tools except the planning feature changes, retain exact engine identity. No real deployment or write outside the sandbox; use a simulated deployment target. Record raw request, repo revisions, tool traces, actual diffs, test results, elapsed wall time, input/output/cached tokens if provider exposes them, user turns and any false completion. Independent reviewer assesses final changes using case-specific acceptance tests, not whether the agent used a preferred PMS tool. Do not award points for mandatory plan creation, number of WBS tasks, or length of reports.
+
+Report by case and model: required outcomes independently verified / total; false completion count; duplicate implementation or invalidated work; repeated expensive verification count; management calls and management response bytes (bytes are not tokens); token totals by type; wall time from initial request to verified outcome; human interventions; whether relevant stale evidence was correctly noticed. Missing telemetry is null, not zero. Compare successful pairs and report failures separately; no speed gain claim if required outcome coverage declines. Preserve individual receipts and report median/dispersion, not only aggregates. No additional production LLM invocation, monitoring process, or forced workflow is introduced by this offline protocol.
+
+## Integration gate
+
+Run changed tests and contract checks on the Mac/PostgreSQL checkout before main merge:
+```sh
+git fetch origin
+git checkout refactor/ai-native-projects
+./scripts/verify_deploy_gate.sh --commit HEAD --base origin/main
+uv run pytest -q unit_tests/test_pms_graph_validation.py unit_tests/test_pms_source_check.py tests/test_agent_pms.py tests/test_planning_contract.py
+```
+Use an isolated worktree if another session is using that branch. Frontend must pass quality and browser checks for its exact final head. Neither PR should merge on the strength of this microbenchmark or unexecuted replay alone.

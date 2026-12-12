@@ -412,7 +412,7 @@ async def delete_task(tid: uuid.UUID, _: User, db: Db,
         db.add(PmsNote(id=retirement_id, project_id=pid, kind="note", status="resolved",
                        severity="low", title=("계획 제외: " + t.title)[:300], body=body,
                        resolved_at=utcnow()))
-        record(db, actor=_, action="pms.plan.retire", target_type="pms_project", target_id=pid,
+        record(db, actor="agent" if _ == "agent" else "user", action="pms.plan.retire", target_type="pms_project", target_id=pid,
                detail={"reason": reason, "retired_ids": [str(t.id)], "retired_tasks": [snapshot],
                        "note_ids": [str(retirement_id)]})
     before = svc.snapshot_parents(nodes, [t.parent_id])

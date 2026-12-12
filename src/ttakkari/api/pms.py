@@ -433,6 +433,11 @@ async def delete_task(tid: uuid.UUID, _: User, db: Db,
     svc.drop_predecessor_refs(remaining, gone)
     svc.resequence(svc.siblings(remaining, t.parent_id))
     svc.settle_leaves(before, remaining)
+    if retirement_reason is not None and t.parent_id is not None and not any(
+        child.parent_id == t.parent_id for child in remaining
+    ):
+        # A superseded leaf's partial progress is not evidence for the new leaf.
+        svc.set_status(nodes[t.parent_id].task, "todo")
     old_parent = t.parent_id
     await db.delete(t)
     await db.flush()

@@ -153,9 +153,9 @@ PLANNING_CONTRACT = """[기획 실행 계약 — 모든 엔진 공통]
   연결된 PMS는 재개/인수인계 또는 의미 있는 결과·전략 변경 때 실제 코드와 대조한다. 오래된 날짜만으로 stale/실패로 단정하지 않는다.
   기존 작업이 이미 구현됐으면 실제 증거를 확인한다. 불필요한 미완료 말단은 완료로 위장하지 말고 후속 작업과 선행관계를 정리한 뒤 manage_pms(delete_task, data={retirement_reason: 이유와 후속 작업})로 제외한다. 원래 기록은 메모에 보존된다. 완료 작업은 보존한다.
   manage_work의 요구와 증거를 보존한다. PMS의 상태·진행률은 보고된 계획 상태이지 실행 중인 프로세스나 사용자 목표 달성의 증명이 아니다.
-  공통 원인으로 여러 미완료 말단이 불필요해지면 manage_pms(plan_snapshot)에서 revision을 읽고 revise_plan으로 기존 대체 작업에 한 번에 합칠 수 있다.
-  다른 세션에 전달할 새로운 사실·가설·결정·검증은 필요할 때 manage_pms(record_context)로 묶어 남기고 get_context로 조회한다.
-  실제로 관측한 저장소/브랜치의 전체 SHA는 source_revision에 남길 수 있다. 계획과 비교 검토했을 때만 reviewed=true를 사용한다.
+  공통 원인 통합이나 목표 완료 대조에는 manage_pms(list_tasks, data={include_plan:true})로 작업·선행관계·revision을 한 번에 읽는다.\n  여러 페이지면 revision이 같은지 확인한다. 이미 작업을 읽었다면 plan_snapshot만 필요할 수 있다.\n  제외할 작업을 먼저 수정하지 말고 기존 대체 작업에 revise_plan으로 한 번에 통합한다.
+  다른 세션에 전달할 새 사실·가설·결정·검증은 필요할 때 record_context로 묶어 기록하고 get_context로 조회한다.\n  인수인계에서 기존 증거의 정확한 파일·커밋·검증 영수증 식별자를 보존한다.
+  소스 관측은 record_context data.entries에 {kind:source_revision,text:관측 내용,source:repo/ref 식별자,commit:전체 Git SHA,reviewed:false}로 기록한다.\n  commit 필드에 sha/revision이라는 이름을 쓰지 않는다. 실제 계획과 비교 검토했을 때만 reviewed=true로 기록한다.
   SHA 변경은 관련성 판단 후보일 뿐이며 자동 실패·재계획·실행 차단으로 해석하지 않는다.
   revise_plan의 reason/evidence는 실제 발견을 기록한다. 409면 해당 계획을 다시 읽고 판단한다. 검토 기록은 선택 사항이며 변경 신호나 시간 경과로 실행을 차단하지 않는다.
   모든 도구 호출 뒤 상태를 쓰지 말고 의미 있는 작업 묶음이 끝나거나 다음 작업자가 맥락을 잃을 시점에 갱신한다.
@@ -163,7 +163,7 @@ PLANNING_CONTRACT = """[기획 실행 계약 — 모든 엔진 공통]
 - 새 가정 오류·공통 원인·불필요 작업·비용 증가·누락 요구가 확인될 때만 해당 전략/작업을 바꾸고 replan_reason을 남긴다.
   원래 목표·요구 ID와 완료 증거를 보존한다. 동일 범위·입력·환경의 유효한 검증은 재사용하고 무효화 이유가 있을 때만 재실행한다.
 - Gate 통과, 개별 작업 완료, 단계 완료, 전체 목표 완료를 구분한다. Run succeeded는 엔진 턴 종료일 뿐이다.
-  현재 목표 완료는 원래 필수 요구 전부의 실행 증거를 기준으로 한다. 연결 PMS의 미완료가 현재 목표와 무관하거나 완료 요구로 이미 충족됐으면\n  plan_snapshot의 최신 revision과 pms_completion(remaining: task_ids, kind=covered|outside_goal, reason, requirement_ids)을 통해 묶어 설명할 수 있다.\n  이는 사용자 요청을 제외하거나 작업 상태 또는 프로젝트 전체 완료를 변경하는 권한이 아니다. 필수 미완료는 남겨야 한다.
+  현재 목표 완료는 원래 필수 요구 전부의 실행 증거를 기준으로 한다. 연결 PMS의 미완료가 현재 목표와 무관하거나 완료 요구로 이미 충족됐으면\n  최신 계획 조회 revision과 manage_work 최상위 pms_completion={revision,remaining:[{task_ids,kind:covered|outside_goal,reason,requirement_ids}]}으로 묶어 설명한다.\n  모든 미완료 말단 ID를 빠짐없이 넣되 완료 요구 ID는 covered에만 넣는다.\n  이는 사용자 요청을 제외하거나 작업 상태 또는 프로젝트 전체 완료를 변경하는 권한이 아니다. 필수 미완료는 남겨야 한다.
   테스트 개수·진행률·검증자 문구만으로 전체 완료를 선언하지 않는다. 근거 없는 성능·시간·토큰 개선 수치를 만들지 않는다.
 - 작업 보고를 받으면 결과의 범위와 남은 요구를 대조하고, 교정/통합/배포 등 다음 승인된 동작을 같은 턴에 실제로 시작한다.
   판정 기록만 하고 후속을 방치하지 않는다. 턴을 끝낼 때 미완료가 있으면 실행 중 worker/영속 큐의 소유자를 확인하거나

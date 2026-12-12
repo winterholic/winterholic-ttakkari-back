@@ -185,6 +185,36 @@ class ItemDisposition(BaseModel):
         return self
 
 
+class PmsRemainingGroup(BaseModel):
+    """Disposition of still-open plan tasks for this goal only; never changes PMS."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    task_ids: list[uuid.UUID] = Field(min_length=1, max_length=2000)
+    kind: Literal["covered", "outside_goal"]
+    reason: str = Field(min_length=8, max_length=1000)
+    requirement_ids: list[str] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_mapping(self):
+        if self.kind == "covered" and not self.requirement_ids:
+            raise ValueError("covered PMS tasks require completed requirement IDs")
+        if self.kind == "outside_goal" and self.requirement_ids:
+            raise ValueError("outside_goal cannot claim requirement coverage")
+        return self
+
+
+class PmsGoalCompletion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: str = Field(min_length=64, max_length=64)
+    remaining: list[PmsRemainingGroup] = Field(min_length=1, max_length=30)
+
+    @model_validator(mode="after")
+    def validate_size(self):
+        ids = [i for group in self.remaining for i in group.task_ids]
+        if len(ids) > 2000 or len(ids) != len(set(ids)):
+            raise ValueError("PMS task IDs must be unique and at most 2000")
+        return self
+
+
 class WorkIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation: Literal["get", "checkpoint"] = "get"
@@ -194,6 +224,7 @@ class WorkIn(BaseModel):
     confirm_original_items: bool = False
     # complete 체크포인트에서 계약과 대응되지 않아 보이는 원본 항목마다의 대응 또는 범위 제외 기록.
     original_item_dispositions: list[ItemDisposition] = Field(default_factory=list, max_length=60)
+    pms_completion: PmsGoalCompletion | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -209,6 +240,10 @@ class WorkIn(BaseModel):
             state = dict(state)
             moved = state.pop("original_item_dispositions")
             data = {**data, "state": state, "original_item_dispositions": data.get("original_item_dispositions") or moved}
+        if isinstance(state, dict) and "pms_completion" in state:
+            state = dict(state)
+            moved = state.pop("pms_completion")
+            data = {**data, "state": state, "pms_completion": data.get("pms_completion") or moved}
         return data
 
 
@@ -659,15 +694,37 @@ async def checkpoint(db: AsyncSession, sess: ChatSession, body: WorkIn) -> dict:
                        else "completion evidence contradicts observed run events")
             raise HTTPException(422, heading + ": " + "; ".join(problems[:6])
                                 + ". Record matching test results or leave the requirement unfinished.")
+    pms_receipt = None
+    if body.pms_completion is not None and (value["status"] != "complete" or not value.get("pms_project_id")):
+        raise HTTPException(422, "pms_completion requires a complete goal linked to PMS")
     if value.get("pms_project_id"):
         from ttakkari.api.pms import _project
-        from ttakkari.pms import service as pms
-        project = await _project(db, uuid.UUID(value["pms_project_id"]))
+        from ttakkari.pms import adaptive, service as pms
+        pid = uuid.UUID(value["pms_project_id"])
         if value["status"] == "complete":
-            ordered, _ = await pms.tree(db, project.id)
-            unfinished = [n.wbs for n in ordered if n.is_leaf and n.status != "done"]
-            if unfinished:
-                raise HTTPException(422, f"unfinished PMS tasks: {', '.join(unfinished[:20])}")
+            project = await adaptive.lock_project(db, pid)
+            tasks = await pms.load_tasks(db, project.id)
+            ordered, _ = pms.build(tasks)
+            unfinished = {n.task.id: n for n in ordered if n.is_leaf and n.status != "done"}
+            disposition = body.pms_completion
+            if unfinished and disposition is None:
+                raise HTTPException(422, "unfinished PMS tasks: " + ", ".join(n.wbs for n in list(unfinished.values())[:20])
+                                    + ". Reconcile the plan, or use pms_completion for a goal narrower than the project.")
+            if disposition is not None:
+                _, revision = adaptive.revisions(project, tasks)
+                if disposition.revision != revision:
+                    raise HTTPException(409, "stale PMS revision; read plan_snapshot again")
+                done = {r["id"] for r in value["requirements"] if r["status"] == "done"}
+                mapped = {ident for group in disposition.remaining for ident in group.task_ids}
+                if mapped != unfinished.keys():
+                    raise HTTPException(422, "pms_completion must account for exactly the current unfinished PMS leaves")
+                for group in disposition.remaining:
+                    if not set(group.requirement_ids) <= done:
+                        raise HTTPException(422, "PMS coverage must reference completed goal requirements")
+                pms_receipt = {**disposition.model_dump(mode="json"), "project_id": str(pid),
+                               "recorded_at": utcnow().isoformat(), "remaining_count": len(unfinished)}
+        else:
+            await _project(db, pid)
     original = current.get("original_request")
     if original is None:
         # 이전 계약을 보관한 뒤라면 그 이후 첫 요청이 이번 계약의 원본이다.
@@ -710,6 +767,9 @@ async def checkpoint(db: AsyncSession, sess: ChatSession, body: WorkIn) -> dict:
              "state_checkpoint_progressed": bool(current.get("state_checkpoint_progressed")) or progressed,
              "auto_generated": False, "original_items_confirmed": confirmed, "progress_ledger": ledger,
              "updated_at": utcnow().isoformat()}
+    saved.pop("pms_completion_receipt", None)
+    if pms_receipt is not None:
+        saved["pms_completion_receipt"] = pms_receipt
     if dispositions:
         saved["original_item_dispositions"] = dispositions[-60:]
     if audit is not None:
@@ -753,7 +813,8 @@ def _archive_entry(current: dict) -> dict:
             "state": current.get("state"), "original_request": current.get("original_request"),
             "additional_requests": current.get("additional_requests") or [],
             "original_items_confirmed": current.get("original_items_confirmed") or [],
-            "original_item_dispositions": current.get("original_item_dispositions") or []}
+            "original_item_dispositions": current.get("original_item_dispositions") or [],
+            "pms_completion_receipt": current.get("pms_completion_receipt")}
 
 
 async def intake_request(db: AsyncSession, sess: ChatSession, run_id: uuid.UUID | None, prompt: str,

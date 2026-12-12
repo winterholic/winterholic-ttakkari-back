@@ -15,7 +15,7 @@ from ttakkari.api.deps import Db
 from ttakkari.audit import record
 from ttakkari.oplog.limits import clamp_chars, fit
 from ttakkari.orchestrator.runtime import OrchestratorSession as AgentSession
-from ttakkari.pms import PmsOperation
+from ttakkari.pms import PmsOperation, adaptive
 from ttakkari.pms import service as svc
 
 router = APIRouter(prefix="/api/agent/pms", tags=["agent"])
@@ -141,7 +141,12 @@ async def manage(body: PmsIn, sid: AgentSession, db: Db, request: Request) -> An
         project_id = (await pms._note(db, item_id)).project_id
     else:
         project_id = _required(body.project_id, "project_id")
-    await pms._project(db, project_id)
+    project = await pms._project(db, project_id)
+    if op == "plan_snapshot":
+        _data(EmptyData, data)
+        return await adaptive.snapshot(db, project)
+    if op == "revise_plan":
+        return await adaptive.revise(db, project_id, _data(adaptive.PlanRevisionIn, data), "agent", sid)
 
     common = {"_": "agent", "db": db}
     if op == "get_project":

@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ttakkari.api.deps import Db
 from ttakkari.audit import record
 from ttakkari.models import AppSetting, PmsMilestone, PmsNote, PmsProject, PmsTask, utcnow
-from ttakkari.pms import adaptive
+from ttakkari.pms import adaptive, memory
 from ttakkari.pms import service as svc
 from ttakkari.security.auth import User, client_ip
 
@@ -221,9 +221,10 @@ async def delete_project(pid: uuid.UUID, _: User, db: Db, request: Request) -> N
     p = await adaptive.lock_project(db, pid)
     record(db, actor="agent" if _ == "agent" else "user", action="pms.project.delete", target_type="pms_project", target_id=p.id, ip=client_ip(request),
            detail={"name": p.name})
-    review = await db.get(AppSetting, adaptive.review_key(pid))
-    if review is not None:
-        await db.delete(review)
+    for key in (adaptive.review_key(pid), memory.key(pid)):
+        row = await db.get(AppSetting, key)
+        if row is not None:
+            await db.delete(row)
     await db.delete(p)
     await db.commit()
 
@@ -238,7 +239,9 @@ async def project_dashboard(pid: uuid.UUID, _: User, db: Db, today: date | None 
             raise HTTPException(403, "소유자 전용 프로젝트 맥락입니다.")
         from ttakkari.pms.context import project_context
         result["context"] = await project_context(db, pid)
-        result["plan"] = await adaptive.snapshot(db, await _project(db, pid))
+        project = await _project(db, pid)
+        result["plan"] = await adaptive.snapshot(db, project)
+        result["memory"] = await memory.view(db, project, plan_revision=result["plan"]["plan_revision"])
     return result
 
 

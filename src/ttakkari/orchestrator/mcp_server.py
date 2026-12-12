@@ -1494,7 +1494,7 @@ async def manage_pms(operation: PmsOperation, project_id: str | None = None, ite
     revise_plan (project_id) data: revision from snapshot, reason, optional evidence, retire_ids (unfinished leaf UUIDs),
     replacement_id (existing unfinished leaf UUID, optional if no dependencies). Atomic consolidation retains notes,
     rewires dependencies and checks cycles. Empty retire_ids records a review, not a mandatory step.
-    A changed plan signals a need for judgment, never an execution gate. On 409 read current plan again.
+    get_context data: optional limit (1–20) and offset. Returns recent reported findings, hypotheses, decisions,\n    validation and source-revision signals. record_context data: entries (1–12), each kind, text, optional evidence;\n    source_revision also requires source (stable repo/ref/scope) and full commit SHA, reviewed=true only after comparing\n    the current plan with that revision. Reports are not independently verified. Use meaningful batches, not every tool call.\n    A changed plan signals a need for judgment, never an execution gate. On 409 read current plan again.
     get_project/list_milestones and ordinary delete operations need no data; dashboard accepts today.
     Null in update data clears nullable fields; omitted fields stay unchanged. Delete project/task removes
     descendants, so first read the target and act within the user's task scope. Unknown fields are rejected."""

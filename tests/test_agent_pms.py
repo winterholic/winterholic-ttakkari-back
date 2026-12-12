@@ -479,3 +479,59 @@ async def test_project_memory_shared_reports_and_source_revision_signals(client,
     dashboard = await client.get(f"/api/pms/projects/{pid}/dashboard?include_context=true", headers=auth)
     assert dashboard.status_code == 200, dashboard.text
     assert dashboard.json()["memory"]["total"] == 6
+
+
+async def test_replay_shared_sdk_cause_legacy_vs_adaptive(client, auth, make_dir):
+    """Same final plan and preserved intent; compare management calls, not model performance."""
+    h = await agent(client, auth, make_dir)
+
+    async def setup(name):
+        pid = (await call(client, h, "create_project", data={"name": name}))["id"]
+        ids = {}
+        for title, deps in [("source map", []), ("SDK gap A", ["source map"]),
+                            ("SDK gap B", ["SDK gap A"]), ("shared serialization", []),
+                            ("independent UI", []), ("integration", ["SDK gap B", "independent UI"]),
+                            ("deployment", ["integration"])]:
+            item = await call(client, h, "create_task", project_id=pid,
+                              data={"title": title, "predecessors": [ids[d] for d in deps]})
+            ids[title] = item["task"]["id"]
+        return pid, ids
+
+    async def final_plan(pid):
+        tasks = (await call(client, h, "list_tasks", project_id=pid, data={"compact": False}))["tasks"]
+        by_id = {t["id"]: t["title"] for t in tasks}
+        return {t["title"]: (t["status"], sorted(by_id[p] for p in t["predecessors"])) for t in tasks}
+
+    legacy_pid, old = await setup("legacy replay")
+    adaptive_pid, new = await setup("adaptive replay")
+    counts = {"legacy": 0, "adaptive": 0}
+
+    async def action(arm, op, **kwargs):
+        counts[arm] += 1
+        return await call(client, h, op, **kwargs)
+
+    # Legacy API: explicitly carry the common prerequisite, move downstream
+    # references, document each superseded task, then delete it in safe order.
+    await action("legacy", "update_task", item_id=old["shared serialization"],
+                 data={"predecessors": [old["source map"]]})
+    await action("legacy", "update_task", item_id=old["integration"],
+                 data={"predecessors": [old["shared serialization"], old["independent UI"]]})
+    for title in ["SDK gap B", "SDK gap A"]:
+        await action("legacy", "create_note", project_id=legacy_pid, data={
+            "title": "Superseded: " + title,
+            "body": f"{old[title]} replaced by {old['shared serialization']} after common cause discovery"})
+        await action("legacy", "delete_task", item_id=old[title])
+
+    snap = await action("adaptive", "plan_snapshot", project_id=adaptive_pid)
+    await action("adaptive", "revise_plan", project_id=adaptive_pid, data={
+        "revision": snap["revision"], "reason": "Common SDK serialization cause",
+        "evidence": "source map and shared serialization path",
+        "retire_ids": [new["SDK gap A"], new["SDK gap B"]],
+        "replacement_id": new["shared serialization"],
+    })
+    assert await final_plan(legacy_pid) == await final_plan(adaptive_pid)
+    assert counts == {"legacy": 6, "adaptive": 2}
+    assert all(status != "done" for status, _ in (await final_plan(adaptive_pid)).values())
+    assert "deployment" in await final_plan(adaptive_pid)
+    notes = (await call(client, h, "list_notes", project_id=adaptive_pid))["notes"]
+    assert all(any(new[title] in n["body"] for n in notes) for title in ["SDK gap A", "SDK gap B"])

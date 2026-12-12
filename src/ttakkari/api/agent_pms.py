@@ -99,18 +99,6 @@ def _fit_page(page: dict[str, Any], max_chars: int | None) -> dict[str, Any]:
     return fit(page, limit)  # 작업 1건이 상한을 넘는 경우(긴 description)는 문자열을 줄인다
 
 
-async def _write_result(db: Any, op: str, item_id: uuid.UUID, project_id: uuid.UUID, old_parent: uuid.UUID | None,
-                        result: dict[str, Any]) -> dict[str, Any]:
-    """작업 쓰기 응답을 요약으로 바꾼다. REST 가 돌려주는 전체 트리는 에이전트에게 주지 않는다."""
-    ordered, nodes = await svc.tree(db, project_id)
-    deleted = op == "delete_task"
-    summary = svc.write_summary(ordered, nodes, None if deleted else item_id,
-                                [old_parent] if op in ("move_task", "delete_task") else [], project_id)
-    if deleted:
-        summary = {"removed": result.get("removed"), "deleted_id": str(item_id), **summary}
-    return summary
-
-
 def _required(value: uuid.UUID | None, name: str) -> uuid.UUID:
     if value is None:
         raise HTTPException(422, {"code": "missing_id", "message": f"{name}가 필요합니다."})
@@ -200,24 +188,14 @@ async def manage(body: PmsIn, sid: AgentSession, db: Db, request: Request) -> An
         model = _data(schema, data)
         record(db, actor="agent", action=f"pms.agent.{op}", target_type="pms_project", target_id=project_id,
                detail={"session_id": str(sid), "item_id": str(item_id) if item_id else None, "fields": list(data)})
-        old_parent = (await pms._task(db, item_id)).parent_id if op == "move_task" else None
-        result = await fn(ident, body=model, **common)
-        if op in ("create_task", "update_task", "move_task"):
-            task_id = uuid.UUID(result["task"]["id"])
-            return await _write_result(db, op, task_id, project_id, old_parent, result)
-        return result
+        return await fn(ident, body=model, **common)
     delete_data = _data(TaskDeleteData if op == "delete_task" else EmptyData, data)
     if op == "delete_project":
         await pms.delete_project(project_id, **common, request=request)
         return {"deleted": True}
     record(db, actor="agent", action=f"pms.agent.{op}", target_type="pms_project", target_id=project_id,
            detail={"session_id": str(sid), "item_id": str(item_id)})
-    old_parent = (await pms._task(db, item_id)).parent_id if op == "delete_task" else None
     if op == "delete_task":
-        result = await pms.delete_task(item_id, **common, retirement_reason=delete_data.retirement_reason)
-        summary = await _write_result(db, op, item_id, project_id, old_parent, result)
-        if "retirement_note_id" in result:
-            summary["retirement_note_id"] = result["retirement_note_id"]
-        return summary
+        return await pms.delete_task(item_id, **common, retirement_reason=delete_data.retirement_reason)
     result = await deletes[op](item_id, **common)
     return result if result is not None else {"deleted": True}

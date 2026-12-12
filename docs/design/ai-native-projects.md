@@ -1,6 +1,6 @@
 # AI-native Projects 개편
 
-상태: 7차 구현 브랜치 (2026-12-12). 검증 및 운영 반영 전.
+상태: 8차 안정화 브랜치 (2026-12-12). 검증 및 운영 반영 전.
 
 ## 목적과 비목표
 
@@ -59,6 +59,15 @@ ADR 0012는 인간 협업용 작업 트리와 기간 가중 rollup을 채택했�
 ## 7차 검증 상태
 
 재계획의 전체 그래프 반복 검사를 O(V+E) Kahn 검사로 변경하고 단위 테스트, 독립 알고리즘 비교 및 재현 스크립트를 추가했다. API 호출 6→2는 고정된 replay 경로의 예상 호출 수이며 PostgreSQL에서 아직 미실행이다. 기존 합성 모델 평가를 개편 전후의 실측으로 오인하지 않는다. 저장소 전체 계약/통합 시험과 최신 frontend CI가 통과할 때까지 draft 유지.
+
+## 8차 안정화 상태
+
+- 프론트 최신 main `7cd950e` (기존 분기점 이후 17커밋)을 main 기반 tree와 11개 개편 파일의 검증된 합성으로 feature branch에 merge commit `b1abe59`로 반영했다. 겹친 AppShell 테스트는 main 변경을 유지한 상태에서 Projects assertion 두 곳만 적용했다. main 자체는 변경하지 않았다.
+- 이전 `4a8833d` 품질 CI 통과, 브라우저 CI 실패 원인은 기존 /tasks 320px light/dark 필터의 가로 넘침이었다. 최신 main에도 남아 있는 필터에 wrap을 추가했다. Projects 개요·계획·활동·맥락 4개 route 및 채워진 목표/Run/소스/이력/의존성 fixture를 strict browser smoke에 추가했다. 프론트 `c18269c` 기준 quality/browser 실행 결과 미확정.
+- 구 기획 API `POST /api/orchestrator/pms/projects/{pid}/tasks`에도 공통 프로젝트 행 잠금을 적용하여 재계획 및 다른 task 쓰기와 직렬화한다. 기존 응답/기획 권한 계약은 보존한다.
+- Run 표시는 연결된 세션/직속 작업자의 서버 기록임을 명시한다. 같은 세션의 이전 목표 Run도 포함될 수 있으므로 현재 목표 실행의 정확한 귀속으로 해석하지 않는다.
+- GitHub에서 받은 graph_validation.py 및 test_pms_graph_validation.py와 독립 Python 환경의 파일 blob SHA가 각각 c52cf425da9974886d11dea599b872b586afc9c9 / 97fffc23895754713d14fd5a98b7510ac400e44f로 일치함을 확인하고 pytest를 실행했다: 2 passed in 0.09s. 전체 앱 fixture/DB 통합 검증은 아니다.
+- 현재 Python 환경에 PostgreSQL, asyncpg, 전체 private checkout이 없고 backend Actions 실행도 관측되지 않았다. Mac의 격리 worktree에서 gate 및 변경 테스트를 실행해야 한다. PR은 draft 유지. 실제 모델 A/B와 운영 측정은 여전히 미실행.
 
 ## 통합 및 검증
 

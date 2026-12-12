@@ -153,7 +153,7 @@ PLANNING_CONTRACT = """[기획 실행 계약 — 모든 엔진 공통]
   연결된 PMS는 재개/인수인계 또는 의미 있는 결과·전략 변경 때 실제 코드와 대조한다. 오래된 날짜만으로 stale/실패로 단정하지 않는다.
   기존 작업이 이미 구현됐으면 실제 증거를 확인한다. 불필요한 미완료 말단은 완료로 위장하지 말고 후속 작업과 선행관계를 정리한 뒤 manage_pms(delete_task, data={retirement_reason: 이유와 후속 작업})로 제외한다. 원래 기록은 메모에 보존된다. 완료 작업은 보존한다.
   manage_work의 요구와 증거를 보존한다. PMS의 상태·진행률은 보고된 계획 상태이지 실행 중인 프로세스나 사용자 목표 달성의 증명이 아니다.
-  공통 원인 통합이나 목표 완료 대조에는 manage_pms(list_tasks, data={include_plan:true})로 작업·선행관계·revision을 한 번에 읽는다.\n  여러 페이지면 revision이 같은지 확인한다. 이미 작업을 읽었다면 plan_snapshot만 필요할 수 있다.\n  제외할 작업을 먼저 수정하지 말고 기존 대체 작업에 revise_plan으로 한 번에 통합한다.
+  공통 원인 통합이나 목표 완료 대조에는 manage_pms(list_tasks, data={include_plan:true})로 작업·선행관계·revision을 한 번에 읽는다.\n  여러 페이지면 revision이 같은지 확인한다. 이미 작업을 읽었다면 plan_snapshot만 필요할 수 있다.\n  제외할 작업을 먼저 수정하지 말고 같은 revision에서 읽은 작업 번호(예: wbs:2)를 revise_plan에 써서 한 번에 통합한다.
   다른 세션에 전달할 새 사실·가설·결정·검증은 필요할 때 record_context로 묶어 기록하고 get_context로 조회한다.\n  인수인계 답변에 기존 사실·가설·파일·커밋·검증 영수증의 식별자를 원문대로 적는다. 필요하면 get_context(data={q:식별자,kind:validation})로 보존된 기록만 좁혀 읽는다.
   소스 관측은 record_context data.entries에 {kind:source_revision,text:관측 내용,source:repo/ref 식별자,commit:전체 Git SHA,reviewed:false}로 기록한다.\n  commit 필드에 sha/revision이라는 이름을 쓰지 않는다. 실제 계획과 비교 검토했을 때만 reviewed=true로 기록한다.
   SHA 변경은 관련성 판단 후보일 뿐이며 자동 실패·재계획·실행 차단으로 해석하지 않는다.

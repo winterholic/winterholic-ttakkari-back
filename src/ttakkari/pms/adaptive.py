@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -19,14 +19,16 @@ from ttakkari.models import AppSetting, AuditLog, PmsNote, PmsProject, PmsTask, 
 from ttakkari.pms import service as svc
 from ttakkari.pms.graph_validation import InvalidGraph, validate_graph
 
+TaskRef = uuid.UUID | Annotated[str, Field(max_length=44, pattern=r"^wbs:[1-9][0-9]*(\.[1-9][0-9]*){0,7}$")]
+
 
 class PlanRevisionIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     revision: str = Field(min_length=64, max_length=64)
     reason: str = Field(min_length=1, max_length=2000)
     evidence: str = Field(default="", max_length=2000)
-    retire_ids: list[uuid.UUID] = Field(default_factory=list, max_length=30)
-    replacement_id: uuid.UUID | None = None
+    retire_ids: list[TaskRef] = Field(default_factory=list, max_length=30)
+    replacement_id: TaskRef | None = None
 
 
 def review_key(pid: uuid.UUID) -> str:
@@ -97,13 +99,24 @@ async def revise(db: AsyncSession, pid: uuid.UUID, body: PlanRevisionIn, actor: 
                           "stale_plan", 409)
         raise svc.bad("계획 또는 진척이 변경됐어요. list_tasks(include_plan=true)로 관련 작업과 revision을 다시 읽어 주세요.",
                       "stale_plan", 409)
-    gone = set(body.retire_ids)
-    if len(gone) != len(body.retire_ids):
+    ordered, nodes = svc.build(tasks)
+    by_wbs = {f"wbs:{node.wbs}": node.task.id for node in ordered}
+
+    def task_id(ref: TaskRef) -> uuid.UUID:
+        if isinstance(ref, uuid.UUID):
+            return ref
+        if ref not in by_wbs:
+            raise svc.bad("The WBS number is absent from the current plan. Copy wbs from the plan read.",
+                          "bad_revision")
+        return by_wbs[ref]
+
+    retire_ids = [task_id(ref) for ref in body.retire_ids]
+    gone = set(retire_ids)
+    if len(gone) != len(retire_ids):
         raise svc.bad("중복 작업 ID가 있어요.", "bad_revision")
-    _, nodes = svc.build(tasks)
     if any(i not in nodes or not nodes[i].is_leaf or nodes[i].status == "done" for i in gone):
         raise svc.bad("같은 프로젝트의 미완료 말단만 제외할 수 있어요.", "bad_revision")
-    replacement = body.replacement_id
+    replacement = task_id(body.replacement_id) if body.replacement_id is not None else None
     if replacement is not None and (not gone or replacement in gone or replacement not in nodes
                                     or not nodes[replacement].is_leaf or nodes[replacement].status == "done"):
         raise svc.bad("대체 작업은 제외 대상이 아닌 같은 프로젝트의 미완료 말단이어야 해요.",
@@ -117,7 +130,7 @@ async def revise(db: AsyncSession, pid: uuid.UUID, body: PlanRevisionIn, actor: 
     notes: list[PmsNote] = []
     originals: list[dict[str, Any]] = []
     if gone:
-        for ident in body.retire_ids:
+        for ident in retire_ids:
             original = svc.task_out(nodes[ident], svc.today_kst())
             originals.append(original)
             notes.append(_note(pid, "계획 제외: " + nodes[ident].task.title,
@@ -127,7 +140,7 @@ async def revise(db: AsyncSession, pid: uuid.UUID, body: PlanRevisionIn, actor: 
     rewired = []
     # Inherit dependencies of retired tasks into the replacement, except retired
     # tasks themselves and the replacement. The final graph is validated below.
-    inherited = [str(ref) for ident in body.retire_ids for ref in nodes[ident].task.predecessors
+    inherited = [str(ref) for ident in retire_ids for ref in nodes[ident].task.predecessors
                  if str(ref) not in gone_str and str(ref) != str(replacement)]
     for task in remaining:
         old = list(map(str, task.predecessors))
@@ -174,7 +187,7 @@ async def revise(db: AsyncSession, pid: uuid.UUID, body: PlanRevisionIn, actor: 
               "reviewed_at": utcnow().isoformat(), "actor": actor,
               "session_id": str(session_id) if session_id else None,
               "previous_plan_revision": previous["plan_revision"],
-              "retired_ids": [str(i) for i in body.retire_ids],
+              "retired_ids": [str(i) for i in retire_ids],
               "replacement_id": str(replacement) if replacement else None,
               "note_ids": [str(n.id) for n in notes]}
     row = await db.get(AppSetting, review_key(pid))

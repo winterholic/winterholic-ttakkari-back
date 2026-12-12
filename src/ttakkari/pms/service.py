@@ -60,8 +60,9 @@ class Node:
         return 1
 
 
-def _order_key(t: PmsTask) -> tuple[int, datetime]:
-    return (t.position, t.created_at)
+def _order_key(t: PmsTask) -> tuple[int, datetime, uuid.UUID]:
+    # Legacy tied siblings must have the same WBS numbers on independent reads.
+    return (t.position, t.created_at, t.id)
 
 
 def build(tasks: list[PmsTask]) -> tuple[list[Node], dict[uuid.UUID, Node]]:

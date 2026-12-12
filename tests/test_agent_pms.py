@@ -683,10 +683,24 @@ async def test_plan_read_combines_dependencies_revision_and_lossless_paging(clie
             "retire_ids": [old], "replacement_id": replacement}})
     assert wrong_field.status_code == 409 and wrong_field.json()["code"] == "stale_plan"
     assert "plan_revision only tracks structure" in wrong_field.json()["message"]
+    old_wbs = "wbs:" + rows[old]["wbs"]
+    replacement_wbs = "wbs:" + rows[replacement]["wbs"]
+    revision_data = {"operation": "revise_plan", "project_id": pid}
+    for write_rev, refs, expected in (
+        (initial["revision"], [old_wbs], 409),
+        (fresh["revision"], [old, old_wbs], 422),
+        (fresh["revision"], ["wbs:999"], 422),
+    ):
+        r = await client.post("/api/agent/pms", headers=h, json={
+            **revision_data, "data": {"revision": write_rev, "reason": "shared cause",
+                                      "retire_ids": refs, "replacement_id": replacement_wbs}})
+        assert r.status_code == expected
     result = await call(client, h, "revise_plan", project_id=pid, data={
         "revision": fresh["revision"], "reason": "shared cause",
-        "retire_ids": [old], "replacement_id": replacement})
+        "retire_ids": [old_wbs], "replacement_id": replacement_wbs})
     assert result["task_total"] == 3
+    assert result["last_review"]["retired_ids"] == [old]
+    assert result["last_review"]["replacement_id"] == replacement
     after = await _list(client, h, pid, include_plan=True)
     assert after["revision"] == result["revision"]
     assert {row["id"]: row["predecessors"] for row in after["tasks"]} == {

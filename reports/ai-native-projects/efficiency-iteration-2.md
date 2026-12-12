@@ -31,3 +31,21 @@ A one-page consolidation flow can use 2 calls (combined read and revise) instead
 3. If actual traces still show overhead, target the highest observed cost. Consider a compact goal read or atomic replacement edit only if demonstrated useful. Avoid broad new features or stricter procedures.
 4. Main/deploy only after existing verification gates; no changes to production in this slice.
 
+## Slice 2 — goal checkpoint and handoff overhead
+
+- MCP manage_work optional response_format=compact/receipt; full remains default. Compact get preserves exact state, original and additional requests, audit, completion receipt and unknown fields. Receipt replaces unchanged state echo with lossless top-level changes/removals, status, revision and pending IDs. Both explicitly identify omitted bookkeeping/history. HTTP payload and persistence unchanged; old backend compatible. Failures are unchanged.
+- get_context adds optional q/kind filters across retained evidence/ID/text/source/commit, case-insensitive substring and AND filter, filtered paging and matched count. Exact evidence is never silently clipped in filtered mode; oversize fails with actionable error. Search is bounded to latest retained 80 entries, not full archive or semantic retrieval.
+- Shared instructions recommend these optional modes for routine checkpoints and exact handoff lookup. No automatic extra reads or mandatory gates.
+
+Independent pytest: 4 passed in 0.04s for work_response.py and test_work_response.py; exact Git blobs cf5c5efb24dde83b04331494df2245332072e009 and a1373fa2ad7dac2eb6cbf242793a9f3f6f759757. Tests cover authoritative state reconstruction, preservation of requests/audit/unknown fields, unmodified errors, and omission of unchanged evidence. Added PostgreSQL context search regression; not yet executed.
+
+Synthetic serialized MCP response, 30 requirements (20 done), two archived contracts, 40 ledger items; same submitted state for receipt. Full uses current JSON serialization, compact uses new serialization. Not live model or HTTP latency measurement.
+
+| Response | Full UTF-8 bytes | New UTF-8 bytes | Reduction |
+|---|---:|---:|---:|
+| get | 21460 | 5353 | 75.06% |
+| checkpoint | 16430 | 493 | 97.00% |
+
+Actual reductions depend on state changes, history and request size. Large new state changes and exact user requests are retained even when expensive. Compact reads do not include old contract evidence unless the caller requests full. MCP-local projection reduces model-facing bytes, not server-to-MCP transport. No measured input-token, elapsed-time or model accuracy improvement yet.
+
+Next: Mac targeted PostgreSQL/MCP tests and paired P01/P03/P04/P05/P07 replay; evaluate whether actual model picks compact/receipt and preserves exact handoff evidence. Use production baseline 4cf9c12 for follow-up comparison. Do not merge/deploy until existing gates pass.

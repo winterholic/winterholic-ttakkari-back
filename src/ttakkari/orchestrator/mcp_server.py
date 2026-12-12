@@ -1270,9 +1270,10 @@ def orchestrator_tool(fn):
 async def manage_work(operation: Literal["get", "checkpoint"] = "get", revision: int = 0,
                       state: dict[str, Any] | None = None, confirm_original_items: bool = False,
                       original_item_dispositions: list[dict[str, Any]] | None = None,
-                      pms_completion: dict[str, Any] | None = None) -> str:
+                      pms_completion: dict[str, Any] | None = None,
+                      response_format: Literal["full", "compact", "receipt"] = "full") -> str:
     """Get/checkpoint this lead's durable goal contract before sustained work and after milestones.
-    checkpoint uses the revision from get (stale writes rejected). state: goal, strategy, requirements
+    response_format=compact for get keeps exact state, user requests, evidence and audit, omitting duplicate\n    scopes and internal bookkeeping/history (full is available). For routine checkpoint use response_format=receipt:\n    revision plus state_changes/state_removed_fields against the submitted state; no unchanged state echo.\n    Apply these fields to the submitted state; if uncertain, get compact. Errors are unchanged.\n    checkpoint uses the latest revision (stale writes rejected). state: goal, strategy, requirements
     [{id,text,status:pending|review|done|waiting|blocked,evidence,wait}], status:active|blocked|paused|complete, next_action;
     optional completed_work, validation, changed_files, decisions (lists of evidence/paths),
     replan_reason, blocker, pms_project_id. Preserve requirement ids/text and original goal when replanning.
@@ -1306,7 +1307,9 @@ async def manage_work(operation: Literal["get", "checkpoint"] = "get", revision:
     # Existing MCP processes can outlive a backend cutover or rollback.
     if pms_completion is not None:
         payload["pms_completion"] = pms_completion
-    return await _call("POST", "/work", payload)
+    raw = await _call("POST", "/work", payload)
+    from ttakkari.orchestrator.work_response import project_work_response
+    return project_work_response(raw, operation=operation, response_format=response_format, submitted_state=state)
 
 
 @orchestrator_tool

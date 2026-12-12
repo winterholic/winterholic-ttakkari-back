@@ -1269,13 +1269,14 @@ def orchestrator_tool(fn):
 @orchestrator_tool
 async def manage_work(operation: Literal["get", "checkpoint"] = "get", revision: int = 0,
                       state: dict[str, Any] | None = None, confirm_original_items: bool = False,
-                      original_item_dispositions: list[dict[str, Any]] | None = None) -> str:
+                      original_item_dispositions: list[dict[str, Any]] | None = None,
+                      pms_completion: dict[str, Any] | None = None) -> str:
     """Get/checkpoint this lead's durable goal contract before sustained work and after milestones.
     checkpoint uses the revision from get (stale writes rejected). state: goal, strategy, requirements
     [{id,text,status:pending|review|done|waiting|blocked,evidence,wait}], status:active|blocked|paused|complete, next_action;
     optional completed_work, validation, changed_files, decisions (lists of evidence/paths),
     replan_reason, blocker, pms_project_id. Preserve requirement ids/text and original goal when replanning.
-    Done requires evidence; complete requires every requirement and linked PMS leaf done. Gate success
+    Done requires evidence; complete requires every requirement done. Linked PMS leaves must be reconciled.\n    If the current goal is narrower than the project, optionally provide pms_completion={revision, remaining:[\n    {task_ids,kind:covered|outside_goal,reason,requirement_ids}]} using the fresh plan_snapshot revision.\n    Account for all unfinished leaves; covered requires completed requirement IDs. This does not change task status,\n    authorize exclusions from the user request, or complete the project. Gate success
     is intermediate. active requires next_action. Record an external wait on the affected requirement
     using status=waiting and wait={target,reason,resume_condition}; keep other work active.
     blocked/paused requires an exact blocker (pause: user request).
@@ -1301,7 +1302,8 @@ async def manage_work(operation: Literal["get", "checkpoint"] = "get", revision:
     cannot be checked are kept as unverified. Evidence strings are assertions, not receipts."""
     return await _call("POST", "/work", {"operation": operation, "revision": revision, "state": state,
                                          "confirm_original_items": confirm_original_items,
-                                         "original_item_dispositions": original_item_dispositions or []})
+                                         "original_item_dispositions": original_item_dispositions or [],
+                                         "pms_completion": pms_completion})
 
 
 @orchestrator_tool

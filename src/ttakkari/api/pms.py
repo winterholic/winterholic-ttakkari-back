@@ -18,7 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ttakkari.api.deps import Db
 from ttakkari.audit import record
-from ttakkari.models import PmsMilestone, PmsNote, PmsProject, PmsTask, utcnow
+from ttakkari.models import AppSetting, PmsMilestone, PmsNote, PmsProject, PmsTask, utcnow
+from ttakkari.pms import adaptive
 from ttakkari.pms import service as svc
 from ttakkari.security.auth import User, client_ip
 
@@ -191,7 +192,7 @@ async def get_project(pid: uuid.UUID, _: User, db: Db) -> dict[str, Any]:
 
 @router.patch("/projects/{pid}")
 async def patch_project(pid: uuid.UUID, body: ProjectPatch, _: User, db: Db) -> dict[str, Any]:
-    p = await _project(db, pid)
+    p = await adaptive.lock_project(db, pid)
     data = body.model_dump(exclude_unset=True)
     svc.check_dates(data.get("start_date", p.start_date),
                     data.get("end_date", p.end_date))
@@ -217,9 +218,12 @@ async def patch_project(pid: uuid.UUID, body: ProjectPatch, _: User, db: Db) -> 
 @router.delete("/projects/{pid}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_project(pid: uuid.UUID, _: User, db: Db, request: Request) -> None:
     """프로젝트와 그 작업·마일스톤·이슈를 모두 지운다."""
-    p = await _project(db, pid)
+    p = await adaptive.lock_project(db, pid)
     record(db, actor="agent" if _ == "agent" else "user", action="pms.project.delete", target_type="pms_project", target_id=p.id, ip=client_ip(request),
            detail={"name": p.name})
+    review = await db.get(AppSetting, adaptive.review_key(pid))
+    if review is not None:
+        await db.delete(review)
     await db.delete(p)
     await db.commit()
 
@@ -234,6 +238,7 @@ async def project_dashboard(pid: uuid.UUID, _: User, db: Db, today: date | None 
             raise HTTPException(403, "소유자 전용 프로젝트 맥락입니다.")
         from ttakkari.pms.context import project_context
         result["context"] = await project_context(db, pid)
+        result["plan"] = await adaptive.snapshot(db, await _project(db, pid))
     return result
 
 
@@ -247,7 +252,7 @@ async def list_tasks(pid: uuid.UUID, _: User, db: Db) -> dict[str, Any]:
 
 @router.post("/projects/{pid}/tasks", status_code=status.HTTP_201_CREATED)
 async def create_task(pid: uuid.UUID, body: TaskIn, _: User, db: Db) -> dict[str, Any]:
-    await _project(db, pid)
+    await adaptive.lock_project(db, pid)
     tasks = await svc.load_tasks(db, pid)
     if len(tasks) >= svc.MAX_TASKS:
         raise svc.bad(f"작업은 프로젝트당 {svc.MAX_TASKS}개까지예요.", "too_many")
@@ -289,9 +294,20 @@ async def _task_response(db: AsyncSession, t: PmsTask) -> dict[str, Any]:
     return {"task": svc.task_out(nodes[t.id], today), "tasks": [svc.task_out(n, today) for n in ordered]}
 
 
+async def _task_for_write(db: AsyncSession, tid: uuid.UUID) -> PmsTask:
+    pid = await db.scalar(select(PmsTask.project_id).where(PmsTask.id == tid))
+    if pid is None:
+        raise _nf("작업")
+    await adaptive.lock_project(db, pid)
+    task = await db.get(PmsTask, tid, populate_existing=True)
+    if task is None:
+        raise _nf("작업")
+    return task
+
+
 @router.patch("/tasks/{tid}")
 async def patch_task(tid: uuid.UUID, body: TaskPatch, _: User, db: Db) -> dict[str, Any]:
-    t = await _task(db, tid)
+    t = await _task_for_write(db, tid)
     tasks = await svc.load_tasks(db, t.project_id)
     _, nodes = svc.build(tasks)
     node = nodes[t.id]
@@ -326,7 +342,7 @@ async def patch_task(tid: uuid.UUID, body: TaskPatch, _: User, db: Db) -> dict[s
 @router.post("/tasks/{tid}/move")
 async def move_task(tid: uuid.UUID, body: MoveIn, _: User, db: Db) -> dict[str, Any]:
     """들여쓰기·내어쓰기·순서 바꾸기 모두 이 호출 하나다."""
-    t = await _task(db, tid)
+    t = await _task_for_write(db, tid)
     tasks = await svc.load_tasks(db, t.project_id)
     _, nodes = svc.build(tasks)
     node = nodes[t.id]
@@ -355,7 +371,7 @@ async def move_task(tid: uuid.UUID, body: MoveIn, _: User, db: Db) -> dict[str, 
 async def delete_task(tid: uuid.UUID, _: User, db: Db,
                       retirement_reason: Annotated[str | None, Query(min_length=1, max_length=2000)] = None) -> dict[str, Any]:
     """하위 작업까지 함께 지운다. 이 작업들을 선행으로 걸어 둔 곳에서는 참조만 뺀다."""
-    t = await _task(db, tid)
+    t = await _task_for_write(db, tid)
     pid = t.project_id
     tasks = await svc.load_tasks(db, pid)
     _, nodes = svc.build(tasks)

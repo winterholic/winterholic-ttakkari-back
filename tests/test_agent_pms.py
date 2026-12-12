@@ -613,3 +613,25 @@ async def test_concurrent_adaptive_writes_only_one_revision_wins(client, auth, m
     assert len({a, b} & {t["id"] for t in tasks}) == 1
     history = (await client.get(f"/api/pms/projects/{pid}/dashboard?include_context=true", headers=auth)).json()["plan_history"]
     assert len(history["entries"]) == 1
+
+
+async def test_source_baseline_survives_project_memory_feed_rotation(client, auth, make_dir):
+    h = await agent(client, auth, make_dir)
+    pid = (await call(client, h, "create_project", data={"name": "memory retention"}))["id"]
+    source = "owner/repo@refs/heads/main"
+    await call(client, h, "record_context", project_id=pid, data={"entries": [
+        {"kind": "source_revision", "text": "baseline reviewed", "source": source,
+         "commit": "a" * 40, "reviewed": True}]})
+    for i in range(7):
+        await call(client, h, "record_context", project_id=pid, data={"entries": [
+            {"kind": "finding", "text": f"finding {i}:{j}"} for j in range(12)]})
+    result = await call(client, h, "get_context", project_id=pid)
+    assert result["total"] == 85 and result["retained"] == 80
+    assert result["history_truncated"] is True
+    assert result["source_index_truncated"] is False
+    assert result["sources"][0]["health"] == "matches"
+    await call(client, h, "record_context", project_id=pid, data={"entries": [
+        {"kind": "source_revision", "text": "branch moved", "source": source, "commit": "b" * 40}]})
+    result = await call(client, h, "get_context", project_id=pid)
+    assert result["sources"][0]["health"] == "revision_changed"
+    assert result["sources"][0]["reviewed_commit"] == "a" * 40

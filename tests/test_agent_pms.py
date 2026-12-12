@@ -327,3 +327,31 @@ async def test_list_tasks_filters_respect_project_and_work_scope(client, auth, m
     hp = await agent(client, auth, make_dir)
     assert (await _list(client, hp, work["id"]))["total"] == 1
     assert (await _list(client, hp, personal["id"], q="개인"))["total"] == 1
+
+
+async def test_reasoned_retirement_preserves_note_and_does_not_fake_completion(client, auth, make_dir):
+    h = await agent(client, auth, make_dir)
+    pid = (await call(client, h, "create_project", data={"name": "adaptive"}))["id"]
+    a = (await call(client, h, "create_task", project_id=pid,
+                    data={"title": "old approach", "description": "original scope"}))["task"]
+    b = (await call(client, h, "create_task", project_id=pid,
+                    data={"title": "replacement", "predecessors": [a["id"]]}))["task"]
+    request = {"operation": "delete_task", "item_id": a["id"],
+               "data": {"retirement_reason": "common cause fixed elsewhere"}}
+    rejected = await client.post("/api/agent/pms", headers=h, json=request)
+    assert rejected.status_code == 422
+    assert not (await call(client, h, "list_notes", project_id=pid))["notes"]
+    await call(client, h, "update_task", item_id=b["id"], data={"predecessors": []})
+    result = await call(client, h, "delete_task", item_id=a["id"], data=request["data"])
+    assert result["removed"] == 1 and result["retirement_note_id"]
+    tasks = (await call(client, h, "list_tasks", project_id=pid))["tasks"]
+    assert [t["id"] for t in tasks] == [b["id"]]
+    assert tasks[0]["status"] == "todo"
+    notes = (await call(client, h, "list_notes", project_id=pid))["notes"]
+    assert len(notes) == 1 and notes[0]["id"] == result["retirement_note_id"]
+    assert notes[0]["kind"] == "note" and notes[0]["status"] == "resolved"
+    assert a["id"] in notes[0]["body"] and "original scope" in notes[0]["body"]
+    await call(client, h, "update_task", item_id=b["id"], data={"status": "done"})
+    rejected = await client.post("/api/agent/pms", headers=h, json={**request, "item_id": b["id"]})
+    assert rejected.status_code == 422
+    assert len((await call(client, h, "list_tasks", project_id=pid))["tasks"]) == 1

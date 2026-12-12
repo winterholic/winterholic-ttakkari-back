@@ -1276,7 +1276,7 @@ async def manage_work(operation: Literal["get", "checkpoint"] = "get", revision:
     [{id,text,status:pending|review|done|waiting|blocked,evidence,wait}], status:active|blocked|paused|complete, next_action;
     optional completed_work, validation, changed_files, decisions (lists of evidence/paths),
     replan_reason, blocker, pms_project_id. Preserve requirement ids/text and original goal when replanning.
-    Done requires evidence; complete requires every requirement done. Linked PMS leaves must be reconciled.\n    If the current goal is narrower than the project, optionally provide pms_completion={revision, remaining:[\n    {task_ids,kind:covered|outside_goal,reason,requirement_ids}]} using the fresh plan_snapshot revision.\n    Account for all unfinished leaves; covered requires completed requirement IDs. This does not change task status,\n    authorize exclusions from the user request, or complete the project. Gate success
+    Done requires evidence; complete requires every requirement done. Linked PMS leaves must be reconciled.\n    If the current goal is narrower than the project, optionally provide pms_completion={revision, remaining:[\n    {task_ids,kind:covered|outside_goal,reason,requirement_ids}]} using a fresh list_tasks(include_plan=true)\n    or plan_snapshot revision. pms_completion is a top-level argument alongside state.\n    Account for all unfinished leaves; covered requires completed requirement IDs. This does not change task status,\n    authorize exclusions from the user request, or complete the project. Gate success
     is intermediate. active requires next_action. Record an external wait on the affected requirement
     using status=waiting and wait={target,reason,resume_condition}; keep other work active.
     blocked/paused requires an exact blocker (pause: user request).
@@ -1474,8 +1474,8 @@ async def create_pms_task(project_id: str, title: str, description: str = "",
 async def manage_pms(operation: PmsOperation, project_id: str | None = None, item_id: str | None = None,
                      data: dict[str, Any] | None = None) -> str:
     """Manage the user's PMS/WBS: projects, task tree/dependencies/progress, milestones and issues/risks.
-    User delegated full PMS management to agents; no extra approval is needed. This does not authorize
-    implementing the planned features. Work sessions remain scoped to work projects.
+    Manage plans within the user-authorized goal; no extra approval for ordinary PMS management. Personal/work
+    is a project filter, not an authorization boundary. Do not infer authorization to implement features.
 
     Project operations use project_id; update/move/delete task/milestone/note use item_id (real UUIDs).
     list_projects data: scope=all|personal|work, q, status=planning|active|on_hold|done.
@@ -1495,11 +1495,10 @@ async def manage_pms(operation: PmsOperation, project_id: str | None = None, ite
     create/update_milestone data: title, due_date (required on create, YYYY-MM-DD), done.
     list_notes data: status=open|resolved|all, kind=issue|risk|note. create/update_note data: title, body,
     kind, severity=low|medium|high, owner, task_id; update also status=open|resolved.
-    plan_snapshot (project_id, no data) returns revision and plan health, separate from progress.
-    revise_plan (project_id) data: revision from snapshot, reason, optional evidence, retire_ids (unfinished leaf UUIDs),
+    For replanning/goal completion, list_tasks(data={"include_plan":true}) returns compact rows with predecessors\n    and the exact whole-project revision from the same read. Keep compact=true, max_chars>=4000. Follow next_offset,\n    check revision equality across pages; on change reread affected rows. No separate snapshot needed.\n    plan_snapshot (project_id, no data) returns revision and plan health if rows are already known.\n    revise_plan (project_id) data: revision from last plan read, reason, optional evidence, retire_ids (unfinished leaf UUIDs),
     replacement_id (existing unfinished leaf UUID, optional if no dependencies). Atomic consolidation retains notes,
-    rewires dependencies and checks cycles. Empty retire_ids records a review, not a mandatory step.
-    get_context data: optional limit (1–20) and offset. Returns recent reported findings, hypotheses, decisions,\n    validation and source-revision signals. record_context data: entries (1–12), each kind, text, optional evidence;\n    source_revision also requires source (stable repo/ref/scope) and full commit SHA, reviewed=true only after comparing\n    the current plan with that revision. Reports are not independently verified. Use meaningful batches, not every tool call.\n    A changed plan signals a need for judgment, never an execution gate. On 409 read current plan again.
+    rewires dependencies and checks cycles. Do not edit tasks you will retire; select existing replacement and consolidate\n    first. Empty retire_ids records an optional review; don't call it just to acknowledge a plan.
+    get_context data: optional limit (1–20) and offset. Returns recent reported findings, hypotheses, decisions,\n    validation and source-revision signals. record_context data: entries (1–12), each kind, text, optional evidence;\n    source_revision example: {"kind":"source_revision","text":"observed HEAD","source":"owner/repo@refs/heads/main",\n    "commit":"<full Git SHA>","reviewed":false}. Use commit, not sha/revision. reviewed=true only after comparing\n    the current plan with that revision. Reports are not independently verified. Use meaningful batches, not every tool call.\n    Keep exact evidence/file/receipt IDs when handing off. A changed plan signals review, not an execution gate.\n    On 409 reread affected rows and fresh revision; do not replay stale arguments.
     get_project/list_milestones and ordinary delete operations need no data; dashboard accepts today.
     Null in update data clears nullable fields; omitted fields stay unchanged. Delete project/task removes
     descendants, so first read the target and act within the user's task scope. Unknown fields are rejected."""

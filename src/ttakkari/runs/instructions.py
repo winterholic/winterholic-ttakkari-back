@@ -154,6 +154,9 @@ PLANNING_CONTRACT = """[기획 실행 계약 — 모든 엔진 공통]
   기존 작업이 이미 구현됐으면 실제 증거를 확인한다. 불필요한 미완료 말단은 완료로 위장하지 말고 후속 작업과 선행관계를 정리한 뒤 manage_pms(delete_task, data={retirement_reason: 이유와 후속 작업})로 제외한다. 원래 기록은 메모에 보존된다. 완료 작업은 보존한다.
   manage_work의 요구와 증거를 보존한다. PMS의 상태·진행률은 보고된 계획 상태이지 실행 중인 프로세스나 사용자 목표 달성의 증명이 아니다.
   공통 원인으로 여러 미완료 말단이 불필요해지면 manage_pms(plan_snapshot)에서 revision을 읽고 revise_plan으로 기존 대체 작업에 한 번에 합칠 수 있다.
+  다른 세션에 전달할 새로운 사실·가설·결정·검증은 필요할 때 manage_pms(record_context)로 묶어 남기고 get_context로 조회한다.
+  실제로 관측한 저장소/브랜치의 전체 SHA는 source_revision에 남길 수 있다. 계획과 비교 검토했을 때만 reviewed=true를 사용한다.
+  SHA 변경은 관련성 판단 후보일 뿐이며 자동 실패·재계획·실행 차단으로 해석하지 않는다.
   revise_plan의 reason/evidence는 실제 발견을 기록한다. 409면 해당 계획을 다시 읽고 판단한다. 검토 기록은 선택 사항이며 변경 신호나 시간 경과로 실행을 차단하지 않는다.
   모든 도구 호출 뒤 상태를 쓰지 말고 의미 있는 작업 묶음이 끝나거나 다음 작업자가 맥락을 잃을 시점에 갱신한다.
   실행·교정 후 completed_work/validation/changed_files/decisions도 갱신한다. 증거에는 대상 revision·명령·결과·범위를 둔다.

@@ -741,3 +741,37 @@ async def test_cancelled_schedule_snapshot_stays_cancelled_after_explicit_goal_r
     assert result["status"] == "skipped", result
     async with sessionmaker()() as db:
         assert not (await db.scalars(select(Run).where(Run.session_id == sid, Run.status == "queued"))).all()
+
+
+async def test_project_context_preserves_goal_identity_and_observed_run_status(client, auth, make_dir):
+    sess, h = await lead(client, auth, make_dir)
+    other, other_h = await lead(client, auth, make_dir)
+    project = (await client.post("/api/pms/projects", headers=auth, json={"name": "Project context"})).json()
+    value = state()
+    value["pms_project_id"] = project["id"]
+    assert (await checkpoint(client, h, value)).status_code == 200
+    assert (await checkpoint(client, other_h, state())).status_code == 200
+    async with sessionmaker()() as db:
+        s = await db.get(ChatSession, UUID(sess["id"]))
+        run = Run(session_id=s.id, workspace_id=s.workspace_id, prompt="actual work",
+                  engine="claude", status=RunStatus.queued)
+        db.add(run)
+        await db.flush()
+        run_id = str(run.id)
+        await db.commit()
+    url = f"/api/pms/projects/{project['id']}/dashboard"
+    assert "context" not in (await client.get(url, headers=auth)).json()
+    response = await client.get(url + "?include_context=true", headers=auth)
+    assert response.status_code == 200, response.text
+    context = response.json()["context"]
+    assert context["goal_total"] == 1 and not context["goals_truncated"]
+    goal = context["goals"][0]
+    assert goal["session_id"] == sess["id"] and goal["session_id"] != other["id"]
+    assert goal["goal"] == value["goal"] and goal["strategy"] == value["strategy"]
+    assert goal["requirements"][0]["evidence"] == value["requirements"][0]["evidence"]
+    assert goal["requirements"][1]["status"] == "pending"
+    assert goal["runs"][0]["id"] == run_id and goal["runs"][0]["status"] == "queued"
+    assert (await client.get(url + "?include_context=true", headers=h)).status_code == 401
+    legacy = await client.post("/api/agent/pms", headers=h,
+                               json={"operation": "dashboard", "project_id": project["id"]})
+    assert legacy.status_code == 200 and "context" not in legacy.json()

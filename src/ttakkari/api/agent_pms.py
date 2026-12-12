@@ -61,6 +61,10 @@ class EmptyData(BaseModel):
     pass
 
 
+class TaskDeleteData(BaseModel):
+    retirement_reason: str | None = Field(default=None, min_length=1, max_length=2000)
+
+
 def _data(model: type[BaseModel], value: dict[str, Any]) -> Any:
     unknown = set(value) - model.model_fields.keys()
     if unknown:
@@ -186,14 +190,18 @@ async def manage(body: PmsIn, sid: AgentSession, db: Db, request: Request) -> An
             task_id = uuid.UUID(result["task"]["id"])
             return await _write_result(db, op, task_id, project_id, old_parent, result)
         return result
-    _data(EmptyData, data)
+    delete_data = _data(TaskDeleteData if op == "delete_task" else EmptyData, data)
     if op == "delete_project":
         await pms.delete_project(project_id, **common, request=request)
         return {"deleted": True}
     record(db, actor="agent", action=f"pms.agent.{op}", target_type="pms_project", target_id=project_id,
            detail={"session_id": str(sid), "item_id": str(item_id)})
     old_parent = (await pms._task(db, item_id)).parent_id if op == "delete_task" else None
-    result = await deletes[op](item_id, **common)
     if op == "delete_task":
-        return await _write_result(db, op, item_id, project_id, old_parent, result)
+        result = await pms.delete_task(item_id, **common, retirement_reason=delete_data.retirement_reason)
+        summary = await _write_result(db, op, item_id, project_id, old_parent, result)
+        if "retirement_note_id" in result:
+            summary["retirement_note_id"] = result["retirement_note_id"]
+        return summary
+    result = await deletes[op](item_id, **common)
     return result if result is not None else {"deleted": True}

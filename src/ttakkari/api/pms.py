@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date
 from typing import Annotated, Any, Literal
@@ -344,13 +345,31 @@ async def move_task(tid: uuid.UUID, body: MoveIn, _: User, db: Db) -> dict[str, 
 
 
 @router.delete("/tasks/{tid}")
-async def delete_task(tid: uuid.UUID, _: User, db: Db) -> dict[str, Any]:
+async def delete_task(tid: uuid.UUID, _: User, db: Db,
+                      retirement_reason: Annotated[str | None, Query(min_length=1, max_length=2000)] = None) -> dict[str, Any]:
     """하위 작업까지 함께 지운다. 이 작업들을 선행으로 걸어 둔 곳에서는 참조만 뺀다."""
     t = await _task(db, tid)
     pid = t.project_id
     tasks = await svc.load_tasks(db, pid)
     _, nodes = svc.build(tasks)
     gone = {t.id} | {d.task.id for d in svc.descendants(nodes[t.id])}
+    retirement_id = None
+    if retirement_reason is not None:
+        reason = retirement_reason.strip()
+        if not reason:
+            raise svc.bad("계획에서 제외하는 이유를 적어 주세요.", "bad_retirement")
+        if not nodes[t.id].is_leaf or nodes[t.id].status == "done":
+            raise svc.bad("완료 기록과 하위 작업은 보존하세요. 필요한 말단 작업부터 정리하세요.", "bad_retirement")
+        if any(str(t.id) in {str(ref) for ref in item.predecessors} for item in tasks):
+            raise svc.bad("이 작업을 참조하는 선행관계를 먼저 정리하세요.", "bad_retirement")
+        snapshot = svc.task_out(nodes[t.id], svc.today_kst())
+        body = reason + "\n\n" + json.dumps(snapshot, ensure_ascii=False, indent=2)
+        if len(body) > 20_000:
+            raise svc.bad("계획 제외 기록이 너무 깁니다. 기존 내용을 보존할 별도 기록을 먼저 남기세요.", "bad_retirement")
+        retirement_id = uuid.uuid4()
+        db.add(PmsNote(id=retirement_id, project_id=pid, kind="note", status="resolved",
+                       severity="low", title=("계획 제외: " + t.title)[:300], body=body,
+                       resolved_at=utcnow()))
     before = svc.snapshot_parents(nodes, [t.parent_id])
     remaining = [x for x in tasks if x.id not in gone]
     svc.drop_predecessor_refs(remaining, gone)
@@ -358,7 +377,10 @@ async def delete_task(tid: uuid.UUID, _: User, db: Db) -> dict[str, Any]:
     svc.settle_leaves(before, remaining)
     await db.delete(t)
     await db.commit()
-    return {"removed": len(gone), "tasks": await svc.tasks_out(db, pid)}
+    result = {"removed": len(gone), "tasks": await svc.tasks_out(db, pid)}
+    if retirement_id is not None:
+        result["retirement_note_id"] = str(retirement_id)
+    return result
 
 
 # ---- 마일스톤

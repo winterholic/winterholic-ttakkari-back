@@ -1490,7 +1490,12 @@ async def manage_pms(operation: PmsOperation, project_id: str | None = None, ite
     create/update_milestone data: title, due_date (required on create, YYYY-MM-DD), done.
     list_notes data: status=open|resolved|all, kind=issue|risk|note. create/update_note data: title, body,
     kind, severity=low|medium|high, owner, task_id; update also status=open|resolved.
-    get_project/list_milestones and delete operations need no data; dashboard accepts today.
+    plan_snapshot (project_id, no data) returns revision and plan health, separate from progress.
+    revise_plan (project_id) data: revision from snapshot, reason, optional evidence, retire_ids (unfinished leaf UUIDs),
+    replacement_id (existing unfinished leaf UUID, optional if no dependencies). Atomic consolidation retains notes,
+    rewires dependencies and checks cycles. Empty retire_ids records a review, not a mandatory step.
+    A changed plan signals a need for judgment, never an execution gate. On 409 read current plan again.
+    get_project/list_milestones and ordinary delete operations need no data; dashboard accepts today.
     Null in update data clears nullable fields; omitted fields stay unchanged. Delete project/task removes
     descendants, so first read the target and act within the user's task scope. Unknown fields are rejected."""
     return await _pms({"operation": operation, "project_id": project_id, "item_id": item_id, "data": data or {}})

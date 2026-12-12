@@ -5,6 +5,7 @@ new model call, or execution gate is introduced here.
 """
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any, Literal
 
@@ -91,10 +92,15 @@ async def view(db: AsyncSession, project: PmsProject, *, limit: int = 12, offset
     entries = stored["entries"]
     newest = list(reversed(entries))
     page = newest[offset:offset + limit]
-    return {"entries": page, "retained": len(entries), "total": stored["total"],
-            "history_truncated": stored["total"] > len(entries),
-            "next_offset": offset + len(page) if offset + len(page) < len(entries) else None,
-            "sources": source_signals(entries, plan_revision)}
+    sources = source_signals(entries, plan_revision)
+    result = {"entries": page, "retained": len(entries), "total": stored["total"],
+              "history_truncated": stored["total"] > len(entries),
+              "next_offset": None, "sources": sources[:8], "source_total": len(sources)}
+    # Preserve complete entries and usable pagination rather than trimming fields.
+    while len(page) > 1 and len(json.dumps(result, ensure_ascii=False)) > 12_000:
+        page.pop()
+    result["next_offset"] = offset + len(page) if offset + len(page) < len(entries) else None
+    return result
 
 
 async def append(db: AsyncSession, pid: uuid.UUID, batch: ContextBatch, sid: uuid.UUID) -> dict[str, Any]:

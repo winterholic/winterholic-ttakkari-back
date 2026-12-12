@@ -636,3 +636,63 @@ async def test_source_baseline_survives_project_memory_feed_rotation(client, aut
     result = await call(client, h, "get_context", project_id=pid)
     assert result["sources"][0]["health"] == "revision_changed"
     assert result["sources"][0]["reviewed_commit"] == "a" * 40
+
+
+async def test_plan_read_combines_dependencies_revision_and_lossless_paging(client, auth, make_dir):
+    h = await agent(client, auth, make_dir)
+    pid = (await call(client, h, "create_project", data={"name": "combined plan"}))["id"]
+
+    async def add(title, predecessors=()):
+        return (await call(client, h, "create_task", project_id=pid,
+                           data={"title": title, "description": "large evidence " * 500,
+                                 "predecessors": list(predecessors)}))["task"]["id"]
+
+    first = await add("prerequisite")
+    old = await add("old", [first])
+    replacement = await add("replacement")
+    dependent = await add("integration", [old])
+    initial = await _list(client, h, pid, include_plan=True, limit=2)
+    rest = await _list(client, h, pid, include_plan=True, limit=2, offset=initial["next_offset"])
+    assert rest["revision"] == initial["revision"]
+    assert initial["revision"] == (await call(client, h, "plan_snapshot", project_id=pid))["revision"]
+    rows = {row["id"]: row for row in initial["tasks"] + rest["tasks"]}
+    assert rows[old]["predecessors"] == [first]
+    assert rows[dependent]["predecessors"] == [old]
+    assert "description" not in rows[old]
+    assert "revision" not in await _list(client, h, pid)
+
+    await call(client, h, "update_task", item_id=first, data={"progress": 40})
+    response = await client.post("/api/agent/pms", headers=h, json={
+        "operation": "revise_plan", "project_id": pid, "data": {
+            "revision": initial["revision"], "reason": "shared cause",
+            "retire_ids": [old], "replacement_id": replacement}})
+    assert response.status_code == 409
+    fresh = await _list(client, h, pid, include_plan=True)
+    assert fresh["plan_revision"] == initial["plan_revision"]
+    assert fresh["revision"] != initial["revision"]
+    result = await call(client, h, "revise_plan", project_id=pid, data={
+        "revision": fresh["revision"], "reason": "shared cause",
+        "retire_ids": [old], "replacement_id": replacement})
+    assert result["task_total"] == 3
+    after = await _list(client, h, pid, include_plan=True)
+    assert after["revision"] == result["revision"]
+    assert {row["id"]: row["predecessors"] for row in after["tasks"]} == {
+        first: [], replacement: [first], dependent: [replacement]}
+    for data in ({"include_plan": True, "compact": False}, {"include_plan": True, "max_chars": 500}):
+        response = await client.post("/api/agent/pms", headers=h, json={
+            "operation": "list_tasks", "project_id": pid, "data": data})
+        assert response.status_code == 422
+
+
+async def test_source_context_bad_fields_return_exact_retry_example(client, auth, make_dir):
+    h = await agent(client, auth, make_dir)
+    pid = (await call(client, h, "create_project", data={"name": "source recovery"}))["id"]
+    base = {"kind": "source_revision", "text": "observed", "source": "owner/repo@refs/heads/main"}
+    for key in ("sha", "revision"):
+        response = await client.post("/api/agent/pms", headers=h, json={
+            "operation": "record_context", "project_id": pid, "data": {"entries": [{**base, key: "a" * 40}]}})
+        assert response.status_code == 422
+        assert "commit" in response.text and "bad_context_entry" in response.text
+    assert (await call(client, h, "get_context", project_id=pid))["total"] == 0
+    result = await call(client, h, "record_context", project_id=pid, data={"entries": [{**base, "commit": "a" * 40}]})
+    assert result["recorded"] == 1

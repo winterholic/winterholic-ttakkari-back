@@ -538,6 +538,8 @@ async def test_replay_shared_sdk_cause_legacy_vs_adaptive(client, auth, make_dir
 
 
 async def test_task_receipt_is_built_once_before_commit(client, auth, make_dir, monkeypatch):
+    import asyncio
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ttakkari.pms import service as svc
@@ -553,23 +555,28 @@ async def test_task_receipt_is_built_once_before_commit(client, auth, make_dir, 
     real_summary = svc.write_summary
 
     async def commit(db):
-        events.append("commit")
+        events.append((asyncio.current_task(), "commit"))
         await real_commit(db)
 
     async def tree(db, project_id):
         if str(project_id) == pid:
-            events.append("tree")
+            events.append((asyncio.current_task(), "tree"))
         return await real_tree(db, project_id)
 
     def summary(*args, **kwargs):
-        events.append("summary")
+        events.append((asyncio.current_task(), "summary"))
         return real_summary(*args, **kwargs)
+
+    def request_events():
+        # Lifespan consumers can commit from separate tasks during the request.
+        request_task = next(task for task, event in events if event == "tree")
+        return [event for task, event in events if task is request_task]
 
     monkeypatch.setattr(AsyncSession, "commit", commit)
     monkeypatch.setattr(svc, "tree", tree)
     monkeypatch.setattr(svc, "write_summary", summary)
     updated = await call(client, h, "update_task", item_id=child["id"], data={"progress": 60})
-    assert events == ["tree", "summary", "commit"], events
+    assert request_events() == ["tree", "summary", "commit"]
     assert updated["task"]["progress"] == 60
     assert updated["ancestors"][0]["id"] == parent["id"]
     assert "tasks" not in updated
@@ -577,7 +584,7 @@ async def test_task_receipt_is_built_once_before_commit(client, auth, make_dir, 
     events.clear()
     deleted = await call(client, h, "delete_task", item_id=child["id"],
                          data={"retirement_reason": "Superseded partial implementation"})
-    assert events == ["tree", "summary", "commit"], events
+    assert request_events() == ["tree", "summary", "commit"]
     assert deleted["removed"] == 1 and deleted["deleted_id"] == child["id"]
     assert deleted["ancestors"][0]["id"] == parent["id"]
     assert deleted["ancestors"][0]["status"] == "todo"

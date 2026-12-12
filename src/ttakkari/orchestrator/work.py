@@ -699,7 +699,8 @@ async def checkpoint(db: AsyncSession, sess: ChatSession, body: WorkIn) -> dict:
         raise HTTPException(422, "pms_completion requires a complete goal linked to PMS")
     if value.get("pms_project_id"):
         from ttakkari.api.pms import _project
-        from ttakkari.pms import adaptive, service as pms
+        from ttakkari.pms import adaptive
+        from ttakkari.pms import service as pms
         pid = uuid.UUID(value["pms_project_id"])
         if value["status"] == "complete":
             project = await adaptive.lock_project(db, pid)

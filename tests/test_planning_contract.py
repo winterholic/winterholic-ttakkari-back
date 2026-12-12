@@ -842,6 +842,7 @@ async def test_scoped_completion_does_not_bypass_pending_requirements(client, au
 async def test_project_context_bounds_goal_projection_and_counts_only_live_session_keys(client, auth, make_dir):
     from datetime import timedelta
     from uuid import uuid4
+
     from ttakkari.models import AppSetting, utcnow
 
     lead_session, _ = await lead(client, auth, make_dir)

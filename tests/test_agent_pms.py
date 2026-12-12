@@ -539,6 +539,7 @@ async def test_replay_shared_sdk_cause_legacy_vs_adaptive(client, auth, make_dir
 
 async def test_task_receipt_is_built_once_before_commit(client, auth, make_dir, monkeypatch):
     from sqlalchemy.ext.asyncio import AsyncSession
+
     from ttakkari.pms import service as svc
 
     h = await agent(client, auth, make_dir)

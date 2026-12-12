@@ -24,7 +24,7 @@
 
 ## 영속 상태와 PMS 연계
 
-`orchestrator/work.py`의 `WorkState`와 기존 `AppSetting`의 `lead-work:<session UUID>`를 쓴다. 새 테이블·마이그레이션·WBS 엔진은 없다. `manage_work`(기획 전용, 읽기/쓰기이므로 readOnlyHint 아님) → `/api/orchestrator/work`는 세션 토큰으로 자기 목표만 다룬다. Worker/일반 대화는 403, 회사 세션의 개인 PMS 연결은 기존 범위 검사로 404다.
+`orchestrator/work.py`의 `WorkState`와 기존 `AppSetting`의 `lead-work:<session UUID>`를 쓴다. 새 테이블·마이그레이션·WBS 엔진은 없다. `manage_work`(기획 전용, 읽기/쓰기이므로 readOnlyHint 아님) → `/api/orchestrator/work`는 세션 토큰으로 자기 목표만 다룬다. Worker/일반 대화는 403이다. 소유자 정책에 따라 개인·회사 기획 세션은 두 분류의 PMS 프로젝트 모두에 연결할 수 있다.
 
 - `goal`, 원문 요청 Run 참조, `strategy`, `requirements[{id,text,status,evidence}]`, `next_action`.
 - `completed_work`, `validation`, `changed_files`, `decisions`, `replan_reason`, `blocker`, 선택적 `pms_project_id`.

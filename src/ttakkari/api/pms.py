@@ -1,7 +1,7 @@
 """프로젝트 관리 PMS · WBS API(ADR 0012). 칸반의 카드와 WBS 의 줄은 같은 pms_tasks 행이다.
 
 작업을 바꾸는 호출은 번호·집계가 다시 계산된 전체 작업 목록(`tasks`)을 함께 돌려준다.
-화면이 한 번의 왕복으로 트리를 맞추고, 에이전트(MCP)가 붙어도 같은 모양을 읽는다.
+화면이 한 번의 왕복으로 트리를 맞춘다. 에이전트(MCP)는 같은 작업을 갱신하고 요약을 받는다.
 """
 
 from __future__ import annotations
@@ -18,7 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ttakkari.api.deps import Db
 from ttakkari.audit import record
-from ttakkari.models import AppSetting, PmsMilestone, PmsNote, PmsProject, PmsTask, utcnow
+from ttakkari.models import (
+    AppSetting,
+    PmsMilestone,
+    PmsNote,
+    PmsProject,
+    PmsTask,
+    utcnow,
+)
 from ttakkari.pms import adaptive, memory
 from ttakkari.pms import service as svc
 from ttakkari.security.auth import User, client_ip
@@ -284,7 +291,7 @@ async def create_task(pid: uuid.UUID, body: TaskIn, _: User, db: Db) -> dict[str
         parent_id = sib.parent_id
     elif parent_id and parent_id not in by_id:
         raise _nf("상위 작업")
-    _, nodes = svc.build(tasks)
+    _ordered, nodes = svc.build(tasks)
     if parent_id and nodes[parent_id].depth + 1 >= svc.MAX_DEPTH:
         raise svc.bad(f"작업은 {svc.MAX_DEPTH}단계까지만 나눌 수 있어요.", "too_deep")
     svc.check_dates(body.start_date, body.end_date)
@@ -343,7 +350,7 @@ async def _task_for_write(db: AsyncSession, tid: uuid.UUID) -> PmsTask:
 async def patch_task(tid: uuid.UUID, body: TaskPatch, _: User, db: Db) -> dict[str, Any]:
     t = await _task_for_write(db, tid)
     tasks = await svc.load_tasks(db, t.project_id)
-    _, nodes = svc.build(tasks)
+    _ordered, nodes = svc.build(tasks)
     node = nodes[t.id]
     data = body.model_dump(exclude_unset=True)
     if not node.is_leaf and ("status" in data or "progress" in data):
@@ -377,7 +384,7 @@ async def move_task(tid: uuid.UUID, body: MoveIn, _: User, db: Db) -> dict[str, 
     """들여쓰기·내어쓰기·순서 바꾸기 모두 이 호출 하나다."""
     t = await _task_for_write(db, tid)
     tasks = await svc.load_tasks(db, t.project_id)
-    _, nodes = svc.build(tasks)
+    _ordered, nodes = svc.build(tasks)
     node = nodes[t.id]
     if body.parent_id is not None:
         if body.parent_id not in nodes:
@@ -406,7 +413,7 @@ async def delete_task(tid: uuid.UUID, _: User, db: Db,
     t = await _task_for_write(db, tid)
     pid = t.project_id
     tasks = await svc.load_tasks(db, pid)
-    _, nodes = svc.build(tasks)
+    _ordered, nodes = svc.build(tasks)
     gone = {t.id} | {d.task.id for d in svc.descendants(nodes[t.id])}
     retirement_id = None
     if retirement_reason is not None:

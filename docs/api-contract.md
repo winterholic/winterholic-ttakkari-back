@@ -433,7 +433,7 @@ payload 는 `{title, body, url, tag}`:
 `description_length`), `ancestors`는 위에서 아래 순서의 compact 조상 경로(집계된 상태·진행률, move는 떠난 경로 포함, delete는 지운 작업의 부모 경로),
 `project`는 `{id, progress, counts, task_total}`이다. delete는 `task` 없이 `removed`·`deleted_id`가 붙는다. 사용자 REST 응답은 그대로다.
 나머지 `data` 필드는 아래 사용자 API의 해당 요청 스키마와 같다. 생략은 보존, nullable 필드의 null은 해제이며 알 수 없는 필드는 422다.
-회사 세션은 회사 프로젝트만 관리한다. MCP의 `manage_pms`가 이 경로를 호출하며 PMS 변경은 사용자 위임에 따라 추가 승인 없이 실행된다.
+개인·회사 세션은 모두 소유자의 개인·회사 프로젝트를 관리할 수 있다. scope는 분류와 조회 필터에 쓰며, 프로젝트 생성 시 생략하면 세션 pool을 기본값으로 쓴다. MCP의 `manage_pms`가 이 경로를 호출하며 PMS 변경은 사용자 위임에 따라 추가 승인 없이 실행된다.
 계획을 등록하는 것은 해당 계획의 실제 개발 승인이 아니다. 읽기와 쓰기의 도구 annotation은 구분한다.
 
 사용자 인증. 오류는 `{code, message}`. 날짜는 `YYYY-MM-DD`(시간대 없음), 오늘 기준은 한국 시간. 칸반 카드와 WBS 줄은 같은 작업이다.

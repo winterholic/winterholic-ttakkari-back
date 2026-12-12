@@ -837,3 +837,45 @@ async def test_scoped_completion_does_not_bypass_pending_requirements(client, au
         "pms_completion": {"revision": snap["revision"], "remaining": [
             {"task_ids": [task["id"]], "kind": "outside_goal", "reason": "Claimed unrelated work"}]}})
     assert response.status_code == 422, response.text
+
+
+async def test_project_context_bounds_goal_projection_and_counts_only_live_session_keys(client, auth, make_dir):
+    from datetime import timedelta
+    from uuid import uuid4
+    from ttakkari.models import AppSetting, utcnow
+
+    lead_session, _ = await lead(client, auth, make_dir)
+    project = (await client.post("/api/pms/projects", headers=auth,
+                                json={"name": "Bounded projection"})).json()
+    pid = project["id"]
+    ids = [lead_session["id"]]
+    for _ in range(12):
+        response = await client.post("/api/sessions", headers=auth, json={
+            "workspace_id": lead_session["workspace_id"], "kind": "orchestrator"})
+        assert response.status_code < 300, response.text
+        ids.append(response.json()["id"])
+    other, _ = await lead(client, auth, make_dir, kind="chat")
+    at = utcnow()
+    async with sessionmaker()() as db:
+        for i, sid in enumerate(ids + [other["id"], str(uuid4()), "invalid"]):
+            value = state()
+            value["pms_project_id"] = pid
+            db.add(AppSetting(key=f"lead-work:{sid}", value={
+                "revision": i + 1, "state": value,
+                "original_request": {"run_id": str(uuid4()), "prompt": "not included"},
+                "history": [{"state": {"goal": "not included"}}]},
+                updated_at=at + timedelta(seconds=i)))
+        archived = await db.get(ChatSession, UUID(ids[-1]))
+        archived.archived_at = at
+        await db.commit()
+    response = await client.get(f"/api/pms/projects/{pid}/dashboard?include_context=true", headers=auth)
+    assert response.status_code == 200, response.text
+    context = response.json()["context"]
+    assert context["goal_total"] == 13
+    assert context["goals_truncated"] is True
+    assert [g["session_id"] for g in context["goals"]] == list(reversed(ids[1:]))
+    assert context["goals"][0]["archived"] is True
+    assert context["goals"][0]["revision"] == 13
+    assert context["goals"][0]["original_request_run_id"]
+    assert "history" not in context["goals"][0]
+    assert "original_request" not in context["goals"][0]

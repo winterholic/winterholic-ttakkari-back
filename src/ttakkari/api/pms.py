@@ -231,8 +231,11 @@ async def delete_project(pid: uuid.UUID, _: User, db: Db, request: Request) -> N
 
 @router.get("/projects/{pid}/dashboard")
 async def project_dashboard(pid: uuid.UUID, _: User, db: Db, today: date | None = None,
-                            include_context: bool = False) -> dict[str, Any]:
+                            include_context: bool = False,
+                            source_account: Annotated[str | None, Query(min_length=1, max_length=64)] = None) -> dict[str, Any]:
     """today 는 테스트·미리보기용. 프로젝트 맥락은 소유자 화면의 선택적 읽기 모델이다."""
+    if source_account is not None and (_ != "owner" or not include_context):
+        raise HTTPException(403 if _ != "owner" else 422, "소유자의 명시적 맥락 조회에서만 소스를 확인해요.")
     result = await svc.dashboard(db, await _project(db, pid), today)
     if include_context:
         if _ != "owner":
@@ -242,6 +245,18 @@ async def project_dashboard(pid: uuid.UUID, _: User, db: Db, today: date | None 
         project = await _project(db, pid)
         result["plan"] = await adaptive.snapshot(db, project)
         result["memory"] = await memory.view(db, project, plan_revision=result["plan"]["plan_revision"])
+        if source_account is not None:
+            from ttakkari.github.errors import GithubError
+            from ttakkari.github.service import get_service
+            from ttakkari.pms.source_check import check_sources
+
+            sources = result["memory"]["sources"]
+            # Release the read transaction before potentially slow upstream I/O.
+            await db.rollback()
+            try:
+                result["remote_sources"] = await check_sources(get_service(), source_account, sources)
+            except GithubError as exc:
+                result["remote_source_error"] = exc.code
     return result
 
 

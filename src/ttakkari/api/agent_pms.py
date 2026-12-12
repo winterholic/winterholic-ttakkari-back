@@ -17,6 +17,7 @@ from ttakkari.oplog.limits import clamp_chars, fit
 from ttakkari.orchestrator.runtime import OrchestratorSession as AgentSession
 from ttakkari.pms import PmsOperation, adaptive, memory
 from ttakkari.pms import service as svc
+from ttakkari.pms.plan_page import fit_plan_page
 
 router = APIRouter(prefix="/api/agent/pms", tags=["agent"])
 
@@ -48,6 +49,7 @@ class TaskQuery(BaseModel):
     status: pms.TaskStatus | None = None
     q: str | None = Field(default=None, max_length=200)
     compact: bool = True
+    include_plan: bool = False  # compact dependency rows + exact whole-project write revision
     limit: int | None = Field(default=None, ge=1, le=svc.COMPACT_LIMIT_MAX)  # 기본 compact 50 / 전체 25
     offset: int = Field(default=0, ge=0)
     max_chars: int | None = Field(default=None, ge=500, le=16000)  # 응답 크기 상한. 기본 6000
@@ -77,6 +79,14 @@ def _data(model: type[BaseModel], value: dict[str, Any]) -> Any:
     try:
         return model.model_validate(value)
     except ValidationError as exc:
+        if model is memory.ContextBatch:
+            # Return field paths rather than echoing potentially large entries.
+            issues = [{"field": ".".join(map(str, err["loc"])), "message": err["msg"][:240]}
+                      for err in exc.errors(include_input=False, include_url=False, include_context=False)[:8]]
+            raise HTTPException(422, {"code": "bad_context_entry", "message":
+                'Use entries=[{"kind":"source_revision","text":"what changed","source":"owner/repo@refs/heads/main","commit":"<full Git SHA>","reviewed":false}]. '
+                "commit is the field name, not sha or revision. Other entry kinds use kind/text/optional evidence only.",
+                "issues": issues}) from exc
         raise HTTPException(422, json.loads(exc.json())) from exc
 
 
@@ -159,9 +169,26 @@ async def manage(body: PmsIn, sid: AgentSession, db: Db, request: Request) -> An
         if not query.compact and limit > svc.FULL_LIMIT_MAX:
             raise HTTPException(422, {"code": "limit_too_large", "message":
                                       f"compact=false 에서는 limit 을 {svc.FULL_LIMIT_MAX} 이하로 쓰세요. parent_id·q 로 좁히거나 offset 으로 나눠 읽으세요."})
+        if query.include_plan and (not query.compact or (query.max_chars is not None and query.max_chars < 4000)):
+            raise svc.bad("include_plan requires compact=true and max_chars >= 4000 (default 6000).",
+                          "bad_plan_page")
+        tasks = None
+        if query.include_plan:
+            # Same short project lock as writers: one coherent revision and task
+            # graph. No commit, review record or remote I/O on this read.
+            project = await adaptive.lock_project(db, project_id)
+            tasks = await svc.load_tasks(db, project_id)
         page = await svc.tasks_page(db, project_id, parent_id=query.parent_id, depth=query.depth, max_depth=query.max_depth,
                                     status_=query.status, q=query.q, compact=query.compact, limit=limit,
-                                    offset=query.offset)
+                                    offset=query.offset, tasks=tasks, include_predecessors=query.include_plan)
+        if tasks is not None:
+            plan_rev, write_rev = adaptive.revisions(project, tasks)
+            page.update(revision=write_rev, plan_revision=plan_rev)
+            bounded = fit_plan_page(page, clamp_chars(query.max_chars))
+            if bounded is None:
+                raise svc.bad("A complete dependency row exceeds max_chars; increase it (up to 16000).",
+                              "plan_page_too_large")
+            return bounded
         return _fit_page(page, query.max_chars)
     if op == "list_milestones":
         _data(EmptyData, data)

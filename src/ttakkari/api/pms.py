@@ -302,15 +302,30 @@ async def create_task(pid: uuid.UUID, body: TaskIn, _: User, db: Db) -> dict[str
     db.add(t)
     sibs.insert(idx, t)
     svc.resequence(sibs)
-    await db.flush()
-    await db.commit()
-    return await _task_response(db, t)
+    return await _commit_task_response(db, t, actor=_)
 
 
 async def _task_response(db: AsyncSession, t: PmsTask) -> dict[str, Any]:
     today = svc.today_kst()
     ordered, nodes = await svc.tree(db, t.project_id)
     return {"task": svc.task_out(nodes[t.id], today), "tasks": [svc.task_out(n, today) for n in ordered]}
+
+
+async def _commit_task_response(db: AsyncSession, task: PmsTask, *, actor: str,
+                                old_parent: uuid.UUID | None = None) -> dict[str, Any]:
+    """Capture the successful write under the project lock, before releasing it.
+
+    The MCP path serializes only the compact result and never rereads the tree
+    after commit, where a concurrent retirement could remove the target.
+    """
+    await db.flush()
+    if actor == "agent":
+        ordered, nodes = await svc.tree(db, task.project_id)
+        result = svc.write_summary(ordered, nodes, task.id, [old_parent], task.project_id)
+    else:
+        result = await _task_response(db, task)
+    await db.commit()
+    return result
 
 
 async def _task_for_write(db: AsyncSession, tid: uuid.UUID) -> PmsTask:
@@ -354,8 +369,7 @@ async def patch_task(tid: uuid.UUID, body: TaskPatch, _: User, db: Db) -> dict[s
         svc.set_status(t, data["status"])
     if data.get("progress") is not None:
         svc.set_progress(t, data["progress"])
-    await db.commit()
-    return await _task_response(db, t)
+    return await _commit_task_response(db, t, actor=_)
 
 
 @router.post("/tasks/{tid}/move")
@@ -382,8 +396,7 @@ async def move_task(tid: uuid.UUID, body: MoveIn, _: User, db: Db) -> dict[str, 
     if old_parent != body.parent_id:
         svc.resequence(svc.siblings(tasks, old_parent, exclude=t.id))
         svc.settle_leaves(before, tasks)
-    await db.commit()
-    return await _task_response(db, t)
+    return await _commit_task_response(db, t, actor=_, old_parent=old_parent)
 
 
 @router.delete("/tasks/{tid}")
@@ -420,11 +433,18 @@ async def delete_task(tid: uuid.UUID, _: User, db: Db,
     svc.drop_predecessor_refs(remaining, gone)
     svc.resequence(svc.siblings(remaining, t.parent_id))
     svc.settle_leaves(before, remaining)
+    old_parent = t.parent_id
     await db.delete(t)
-    await db.commit()
-    result = {"removed": len(gone), "tasks": await svc.tasks_out(db, pid)}
+    await db.flush()
+    if _ == "agent":
+        ordered, nodes = await svc.tree(db, pid)
+        result = {"removed": len(gone), "deleted_id": str(tid),
+                  **svc.write_summary(ordered, nodes, None, [old_parent], pid)}
+    else:
+        result = {"removed": len(gone), "tasks": await svc.tasks_out(db, pid)}
     if retirement_id is not None:
         result["retirement_note_id"] = str(retirement_id)
+    await db.commit()
     return result
 
 

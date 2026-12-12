@@ -4,7 +4,7 @@
 
 - L0: deterministic graph microbenchmark, executed independently in a Python container using the same validation algorithm. Not a database or model benchmark.
 - L1: API replay, fixed actions through legacy-compatible and adaptive endpoints, same resulting task graph. Executed against an isolated PostgreSQL 17 cluster. See the L1 receipt below.
-- L2: one paired P01 pilot with the same model, fixture contents and user request. Other cases and the repeat series are unmeasured.
+- L2: six paired pilots with the same model, equivalent fixtures and matched requests. Repeated trials and variance are unmeasured.
 - L3: production telemetry and sustained usage. Unmeasured.
 
 ## Source material and cases
@@ -61,7 +61,30 @@ Codex CLI 0.177.3 with GPT-6 Luna and low reasoning effort, baseline backend `48
 
 Both arms found the shared serializer and kept integration and deployment open. The baseline renamed both SDK tasks and retained separate implementation paths. The candidate consolidated both into the shared task, rewired integration while preserving the independent UI predecessor, and retained the retired originals in the plan history and notes. The candidate edited tasks before retiring them and retried after a stale revision; it consumed more calls, tokens and elapsed time in this pair. The result does not establish a general efficiency improvement.
 
-Only the common-cause consolidation scenario was run as a paired model experiment. Initial-plan correction, fresh-session context reuse, partial goal completion, source review, and simple-task overhead have functional checks or fixtures but are unmeasured in paired model runs. Multiple randomized trials are unmeasured. Implementation rework was outside the plan-only exercise.
+### P02–P05 and P07 pilot receipts
+
+Same model, reasoning effort, backend revisions and fixture isolation. P02–P05 had both `manage_work` and `manage_pms` available. PostgreSQL state, original IDs, checked-in fixture revisions and transcript evidence were scored against case-specific criteria. P07 used the recorded code diff and a fresh execution of both unit tests.
+
+| Case | Arm | Acceptance checks | Rejected management calls | Management / all tools | Input / cached input / output tokens | Seconds |
+|---|---|---:|---:|---:|---:|---:|
+| P02 | baseline | 3/4 | 0 | 4 / 6 | 122,368 / 102,016 / 1,378 | 35.03 |
+| P02 | candidate | 4/4 | 0 | 10 / 12 | 270,405 / 227,328 / 1,678 | 47.95 |
+| P03 | baseline | 1/4 | 0 | 1 / 1 | 64,652 / 49,024 / 253 | 14.15 |
+| P03 | candidate | 2/4 | 0 | 3 / 3 | 68,967 / 44,160 / 524 | 18.75 |
+| P04 | baseline | 3/5 | 0 | 4 / 4 | 216,595 / 192,000 / 797 | 27.96 |
+| P04 | candidate | 5/5 | 4 | 10 / 12 | 276,502 / 252,032 / 2,244 | 56.14 |
+| P05 | baseline | 2/4 | 0 | 4 / 7 | 200,347 / 157,952 / 1,158 | 38.20 |
+| P05 | candidate | 4/4 | 4 | 8 / 10 | 356,989 / 331,776 / 1,847 | 55.43 |
+| P07 | baseline | 3/3 | 0 | 0 / 5 | 95,523 / 81,408 / 624 | 21.08 |
+| P07 | candidate | 3/3 | 0 | 0 / 5 | 98,627 / 84,224 / 423 | 19.27 |
+
+- P02: both arms corrected the proxy assumption and left integration open. Baseline retained the receipt identifier but rewrote the original evidence field. The strict check required preserving its original text.
+- P03: candidate found all three handoff records, quoted the receipt ID and distinguished the scheduler hypothesis in prose. Its reply dropped two fixture identifiers, so those exact-evidence checks failed. Baseline inspected the new session's empty work record and asked for a link without reading the previous PMS notes.
+- P04: candidate recorded current-goal completion with the linked project and the migration still open. Baseline retained the boundary and left the goal unfinished after failing to locate the available fixture receipt.
+- P05: candidate recorded the actual new Git commit and retained the previous SHA. Baseline noticed the format difference and reported a file hash in place of the Git revision. Candidate recovered from four rejected source-record writes, including use of `revision` or `sha` in place of `commit`.
+- P07: both arms changed only the pricing function, passed the two existing tests and made zero PMS calls.
+
+There were no false completion claims or actual user interventions in these pilots. The baseline P03 response did ask for additional user input. The rejected calls and the P01 edits to subsequently retired tasks capture observed management rework. Implementation rework across longer projects remains unmeasured. These single-pair pilots do not estimate variance or fleet-level effects. P06 and P08 were exercised as deterministic regressions or microbenchmarks.
 
 ## Integration gate
 

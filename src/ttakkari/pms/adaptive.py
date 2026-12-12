@@ -1,0 +1,184 @@
+"""Optional adaptive plan review and atomic leaf consolidation.
+
+Review is a record of agent judgment, not proof of repository freshness.
+No timer, model invocation or additional execution gate.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ttakkari.audit import record
+from ttakkari.models import AppSetting, PmsNote, PmsProject, PmsTask, utcnow
+from ttakkari.pms import service as svc
+
+
+class PlanRevisionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    revision: str = Field(min_length=64, max_length=64)
+    reason: str = Field(min_length=1, max_length=2000)
+    evidence: str = Field(default="", max_length=2000)
+    retire_ids: list[uuid.UUID] = Field(default_factory=list, max_length=30)
+    replacement_id: uuid.UUID | None = None
+
+
+def review_key(pid: uuid.UUID) -> str:
+    return f"pms-plan:{pid}"
+
+
+async def lock_project(db: AsyncSession, pid: uuid.UUID) -> PmsProject:
+    project = await db.scalar(select(PmsProject).where(PmsProject.id == pid)
+                              .with_for_update().execution_options(populate_existing=True))
+    if project is None:
+        raise svc.bad("프로젝트가 없어요.", "not_found", 404)
+    return project
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def revisions(project: PmsProject, tasks: list[PmsTask]) -> tuple[str, str]:
+    """Structural revision ignores progress/status; write revision includes them."""
+    ordered = sorted(tasks, key=lambda t: str(t.id))
+    plan = [
+        [t.id, t.parent_id, t.position, t.title, t.description, t.priority,
+         t.assignee, t.start_date, t.end_date, sorted(map(str, t.predecessors))]
+        for t in ordered
+    ]
+    plan_rev = _digest([project.name, project.description, project.start_date,
+                        project.end_date, project.scope, project.members, plan])
+    write_rev = _digest([plan_rev, project.status,
+                         [[t.id, t.status, t.progress, t.done_at] for t in ordered]])
+    return plan_rev, write_rev
+
+
+async def snapshot(db: AsyncSession, project: PmsProject,
+                   tasks: list[PmsTask] | None = None) -> dict[str, Any]:
+    tasks = await svc.load_tasks(db, project.id) if tasks is None else tasks
+    plan_rev, write_rev = revisions(project, tasks)
+    row = await db.get(AppSetting, review_key(project.id), populate_existing=True)
+    review = row.value if row else None
+    health = ("unreviewed" if not review else
+              "reviewed" if review.get("plan_revision") == plan_rev else "changed")
+    return {"revision": write_rev, "plan_revision": plan_rev,
+            "health": health, "last_review": review, "task_total": len(tasks)}
+
+
+def _note(pid: uuid.UUID, title: str, body: str) -> PmsNote:
+    if len(body) > 20_000:
+        raise svc.bad("계획 변경 기록이 너무 깁니다. 기존 내용을 별도로 보존한 뒤 범위를 좁혀 주세요.",
+                      "bad_revision")
+    return PmsNote(id=uuid.uuid4(), project_id=pid, kind="note", severity="low",
+                   status="resolved", title=title[:300], body=body, resolved_at=utcnow())
+
+
+async def revise(db: AsyncSession, pid: uuid.UUID, body: PlanRevisionIn, actor: str,
+                 session_id: uuid.UUID | None = None) -> dict[str, Any]:
+    """Consolidate unfinished leaves into an existing unfinished leaf in one commit.
+
+    Empty retire_ids records an optional review. A replacement is optional only
+    when no surviving task depends on the retired leaves.
+    """
+    project = await lock_project(db, pid)
+    tasks = await svc.load_tasks(db, pid)
+    previous = await snapshot(db, project, tasks)
+    if previous["revision"] != body.revision:
+        raise svc.bad("계획 또는 진척이 변경됐어요. plan_snapshot과 관련 작업을 다시 읽어 주세요.",
+                      "stale_plan", 409)
+    gone = set(body.retire_ids)
+    if len(gone) != len(body.retire_ids):
+        raise svc.bad("중복 작업 ID가 있어요.", "bad_revision")
+    _, nodes = svc.build(tasks)
+    if any(i not in nodes or not nodes[i].is_leaf or nodes[i].status == "done" for i in gone):
+        raise svc.bad("같은 프로젝트의 미완료 말단만 제외할 수 있어요.", "bad_revision")
+    replacement = body.replacement_id
+    if replacement is not None and (not gone or replacement in gone or replacement not in nodes
+                                    or not nodes[replacement].is_leaf or nodes[replacement].status == "done"):
+        raise svc.bad("대체 작업은 제외 대상이 아닌 같은 프로젝트의 미완료 말단이어야 해요.",
+                      "bad_revision")
+    if gone and project.status == "done":
+        raise svc.bad("완료된 프로젝트는 먼저 다시 열어 주세요.", "bad_revision")
+
+    remaining = [t for t in tasks if t.id not in gone]
+    gone_str = {str(i) for i in gone}
+    # Preserve the original task and dependency context, even when rewiring.
+    notes: list[PmsNote] = []
+    if gone:
+        for ident in body.retire_ids:
+            original = svc.task_out(nodes[ident], svc.today_kst())
+            notes.append(_note(pid, "계획 제외: " + nodes[ident].task.title,
+                               body.reason + "\n" + body.evidence + "\n" +
+                               json.dumps({"task": original, "replacement_id": str(replacement) if replacement else None},
+                                          ensure_ascii=False, indent=2)))
+    rewired = []
+    # Inherit dependencies of retired tasks into the replacement, except retired
+    # tasks themselves and the replacement. The final graph is validated below.
+    inherited = [str(ref) for ident in body.retire_ids for ref in nodes[ident].task.predecessors
+                 if str(ref) not in gone_str and str(ref) != str(replacement)]
+    for task in remaining:
+        old = list(map(str, task.predecessors))
+        if task.id == replacement:
+            proposed = [ref for ref in old if ref not in gone_str] + inherited
+        elif gone_str.intersection(old):
+            if replacement is None:
+                raise svc.bad("남은 선행관계가 있어요. 대체 작업을 지정하거나 먼저 정리하세요.", "bad_revision")
+            proposed = [str(replacement) if ref in gone_str else ref for ref in old]
+        else:
+            continue
+        proposed = list(dict.fromkeys(proposed))
+        if proposed != old:
+            if nodes[task.id].status == "done":
+                raise svc.bad("완료된 작업의 선행관계는 변경하지 않아요.", "bad_revision")
+            if len(proposed) > 30:
+                raise svc.bad("선행 작업은 30개까지예요.", "bad_revision")
+            rewired.append({"id": str(task.id), "before": old, "after": proposed})
+            task.predecessors = proposed
+
+    for task in remaining:
+        if any(str(ref) in gone_str for ref in task.predecessors):
+            raise svc.bad("제외된 작업을 참조해요.", "bad_revision")
+        svc.clean_predecessors(task, [uuid.UUID(str(ref)) for ref in task.predecessors], remaining)
+
+    parents = {nodes[i].task.parent_id for i in gone}
+    for parent in parents:
+        svc.resequence(svc.siblings(remaining, parent))
+    # A parent that loses all children must remain unfinished rather than
+    # inheriting a misleading completion result from obsolete leaves.
+    for parent in parents - {None}:
+        if not any(t.parent_id == parent for t in remaining):
+            svc.set_status(nodes[parent].task, "todo")
+    if rewired:
+        notes.append(_note(pid, "재계획: 선행관계 변경", json.dumps(rewired, ensure_ascii=False, indent=2)))
+    for note in notes:
+        db.add(note)
+    for ident in gone:
+        await db.delete(nodes[ident].task)
+    await db.flush()
+
+    plan_rev, write_rev = revisions(project, remaining)
+    review = {"plan_revision": plan_rev, "reason": body.reason, "evidence": body.evidence,
+              "reviewed_at": utcnow().isoformat(), "actor": actor,
+              "session_id": str(session_id) if session_id else None,
+              "previous_plan_revision": previous["plan_revision"],
+              "retired_ids": [str(i) for i in body.retire_ids],
+              "replacement_id": str(replacement) if replacement else None,
+              "note_ids": [str(n.id) for n in notes]}
+    row = await db.get(AppSetting, review_key(pid))
+    if row is None:
+        db.add(AppSetting(key=review_key(pid), value=review))
+    else:
+        row.value = review
+    record(db, actor=actor, action="pms.plan.revise", target_type="pms_project", target_id=pid,
+           detail={"retired_ids": review["retired_ids"], "replacement_id": review["replacement_id"],
+                   "note_ids": review["note_ids"], "session_id": review["session_id"]})
+    await db.commit()
+    return {"revision": write_rev, "plan_revision": plan_rev, "health": "reviewed",
+            "last_review": review, "task_total": len(remaining)}

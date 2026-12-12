@@ -244,6 +244,7 @@ async def project_dashboard(pid: uuid.UUID, _: User, db: Db, today: date | None 
         result["context"] = await project_context(db, pid)
         project = await _project(db, pid)
         result["plan"] = await adaptive.snapshot(db, project)
+        result["plan_history"] = await adaptive.recent_revisions(db, pid)
         result["memory"] = await memory.view(db, project, plan_revision=result["plan"]["plan_revision"])
         if source_account is not None:
             from ttakkari.github.errors import GithubError
@@ -411,6 +412,9 @@ async def delete_task(tid: uuid.UUID, _: User, db: Db,
         db.add(PmsNote(id=retirement_id, project_id=pid, kind="note", status="resolved",
                        severity="low", title=("계획 제외: " + t.title)[:300], body=body,
                        resolved_at=utcnow()))
+        record(db, actor=_, action="pms.plan.retire", target_type="pms_project", target_id=pid,
+               detail={"reason": reason, "retired_ids": [str(t.id)], "retired_tasks": [snapshot],
+                       "note_ids": [str(retirement_id)]})
     before = svc.snapshot_parents(nodes, [t.parent_id])
     remaining = [x for x in tasks if x.id not in gone]
     svc.drop_predecessor_refs(remaining, gone)

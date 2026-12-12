@@ -677,6 +677,12 @@ async def test_plan_read_combines_dependencies_revision_and_lossless_paging(clie
     fresh = await _list(client, h, pid, include_plan=True)
     assert fresh["plan_revision"] == initial["plan_revision"]
     assert fresh["revision"] != initial["revision"]
+    wrong_field = await client.post("/api/agent/pms", headers=h, json={
+        "operation": "revise_plan", "project_id": pid, "data": {
+            "revision": fresh["plan_revision"], "reason": "shared cause",
+            "retire_ids": [old], "replacement_id": replacement}})
+    assert wrong_field.status_code == 409 and wrong_field.json()["code"] == "stale_plan"
+    assert "plan_revision only tracks structure" in wrong_field.json()["message"]
     result = await call(client, h, "revise_plan", project_id=pid, data={
         "revision": fresh["revision"], "reason": "shared cause",
         "retire_ids": [old], "replacement_id": replacement})
@@ -699,7 +705,11 @@ async def test_source_context_bad_fields_return_exact_retry_example(client, auth
         response = await client.post("/api/agent/pms", headers=h, json={
             "operation": "record_context", "project_id": pid, "data": {"entries": [{**base, key: "a" * 40}]}})
         assert response.status_code == 422
-        assert "commit" in response.text and "bad_context_entry" in response.text
+        payload = response.json()
+        assert payload["code"] == "bad_context_entry"
+        assert f"entries.0.{key}:" in payload["message"]
+        assert '"commit"' in payload["message"]
+        assert "a" * 40 not in payload["message"]
     assert (await call(client, h, "get_context", project_id=pid))["total"] == 0
     result = await call(client, h, "record_context", project_id=pid, data={"entries": [{**base, "commit": "a" * 40}]})
     assert result["recorded"] == 1

@@ -83,13 +83,19 @@ def _data(model: type[BaseModel], value: dict[str, Any]) -> Any:
         return model.model_validate(value)
     except ValidationError as exc:
         if model is memory.ContextBatch:
-            # Return field paths rather than echoing potentially large entries.
-            issues = [{"field": ".".join(map(str, err["loc"])), "message": err["msg"][:240]}
-                      for err in exc.errors(include_input=False, include_url=False, include_context=False)[:8]]
-            raise HTTPException(422, {"code": "bad_context_entry", "message":
-                'Use entries=[{"kind":"source_revision","text":"what changed","source":"owner/repo@refs/heads/main","commit":"<full Git SHA>","reviewed":false}]. '
-                "commit is the field name, not sha or revision. Other entry kinds use kind/text/optional evidence only.",
-                "issues": issues}) from exc
+            # HTTPException responses expose code and message; include bounded diagnostics there.
+            issues = exc.errors(include_input=False, include_url=False, include_context=False)[:4]
+            paths = "; ".join(
+                f"{'.'.join(map(str, error['loc']))[:96]}: {error['msg'][:120]}"
+                for error in issues
+            )
+            raise svc.bad(
+                f'Invalid context fields: {paths}. '
+                'For source_revision use {"kind":"source_revision","text":"what changed",'
+                '"source":"owner/repo@refs/heads/main","commit":"<40 or 64 hex Git commit>","reviewed":false}. '
+                'If the commit is unavailable, record a finding with text and evidence.',
+                "bad_context_entry",
+            ) from exc
         raise HTTPException(422, json.loads(exc.json())) from exc
 
 

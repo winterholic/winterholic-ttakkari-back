@@ -92,6 +92,9 @@ async def revise(db: AsyncSession, pid: uuid.UUID, body: PlanRevisionIn, actor: 
     tasks = await svc.load_tasks(db, pid)
     previous = await snapshot(db, project, tasks)
     if previous["revision"] != body.revision:
+        if previous["plan_revision"] == body.revision:
+            raise svc.bad("Use the exact revision field from the plan read; plan_revision only tracks structure.",
+                          "stale_plan", 409)
         raise svc.bad("계획 또는 진척이 변경됐어요. list_tasks(include_plan=true)로 관련 작업과 revision을 다시 읽어 주세요.",
                       "stale_plan", 409)
     gone = set(body.retire_ids)

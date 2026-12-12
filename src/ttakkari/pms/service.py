@@ -162,13 +162,14 @@ def task_compact(n: Node) -> dict[str, Any]:
 async def tasks_page(db: AsyncSession, project_id: uuid.UUID, *, parent_id: uuid.UUID | None = None,
                      depth: int | None = None, max_depth: int | None = None, status_: str | None = None,
                      q: str | None = None, compact: bool = True, limit: int = DEFAULT_LIMIT, offset: int = 0,
-                     today: date | None = None) -> dict[str, Any]:
+                     today: date | None = None, tasks: list[PmsTask] | None = None,
+                     include_predecessors: bool = False) -> dict[str, Any]:
     """트리 순서(번호순)로 편 작업에 필터를 걸고 offset/limit 으로 자른다.
 
     집계 상태·깊이는 전체 트리에서 계산한 뒤 거르므로 필터가 번호·집계 값을 바꾸지 않는다.
     """
     today = today or today_kst()
-    ordered, nodes = await tree(db, project_id)
+    ordered, nodes = await tree(db, project_id) if tasks is None else build(tasks)
     if parent_id is not None and parent_id not in nodes:
         raise HTTPException(status.HTTP_404_NOT_FOUND, {"code": "not_found", "message": "상위 작업을 찾을 수 없어요."})
     needle = q.strip().casefold() if q else ""
@@ -183,7 +184,11 @@ async def tasks_page(db: AsyncSession, project_id: uuid.UUID, *, parent_id: uuid
     page = picked[offset:offset + limit]
     end = offset + len(page)
     more = end < len(picked)
-    return {"tasks": [task_compact(n) if compact else task_out(n, today) for n in page],
+    rows = [task_compact(n) if compact else task_out(n, today) for n in page]
+    if compact and include_predecessors:
+        for row, node in zip(rows, page):
+            row["predecessors"] = list(map(str, node.task.predecessors))
+    return {"tasks": rows,
             "compact": compact, "total": len(picked), "project_total": len(ordered),
             "offset": offset, "limit": limit, "returned": len(page), "has_more": more,
             "next_offset": end if more else None}

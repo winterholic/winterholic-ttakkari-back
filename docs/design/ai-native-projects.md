@@ -1,6 +1,6 @@
 # AI-native Projects 개편
 
-상태: 8차 안정화 브랜치 (2026-12-12). 검증 및 운영 반영 전.
+상태: 10차 안정화 브랜치 (2026-12-12). 검증 및 운영 반영 전.
 
 ## 목적과 비목표
 
@@ -77,6 +77,14 @@ ADR 0012는 인간 협업용 작업 트리와 기간 가중 rollup을 채택했�
 - 새 회귀 테스트: compact receipt 1회 생성 및 commit 순서, 마지막 자식 retirement 후 parent 진척, 동시 두 revision write 중 200/409 및 감사 이력 1건. 작성 완료, PostgreSQL 실행 미확인.
 - frontend head c18269c quality CI success (48954139432); browser CI in_progress (48954139439). 기존 브라우저 실패는 /tasks 320px overflow이며 수정한 최종 head의 browser 결과는 아직 확정되지 않았다. main 병합/배포 없음.
 - backend gate 및 실제 모델 A/B는 계속 미실행. PR head 변경으로 이전 검증 결과를 새 head 통과로 간주하지 않는다.
+
+## 10차 안정화 상태
+
+- 프론트 head `c18269c412fdcd3edb902db8d8abff22194841e9`: Frontend quality success (48954139432), Browser quality success (48954139439; Chromium 150569215625, WebKit 150569216003 모두 통과). 최신 main 통합 및 4개 Projects route/fixture가 포함된 정확한 head의 결과. 이번 차수 프론트 코드는 변경하지 않았다.
+- 프로젝트 관제의 goal 조회는 SQL에서 canonical session key를 join, count window 및 limit 12 적용. 전체 checkpoint/history를 가져오던 경로 대신 필요한 state/receipt/revision/request_run_id만 투영한다. 실제 DB 조회/응답시간 실측은 미실행. orphan/non-lead 제외, 13개 목표 count/limit 및 보관 세션 보존 회귀 작성.
+- 일반 공유 활동 최신 80건과 소스 검토 기준을 분리. 최근 관측된 최대 32개 소스의 latest/reviewed 메타데이터를 유지하며 8개를 반환. 오래된 형식은 남아 있는 활동으로만 lazy 초기화하고 누락될 수 있는 기준은 source_index_truncated로 표시. 기준 유실을 일치로 해석하지 않는다. 새 DB 마이그레이션·원격 자동 호출·실행 차단 없음.
+- 독립 Python 실행: GitHub blob SHA와 일치하는 source_state.py (873dcbdee03a124fbf5d91c8c0054e0cb0fb5f20), test_pms_source_state.py (8822d42b184c13c39b73e35b4fd9a708fe37d2de), 3 passed in 0.06s. 이전 그래프 2개와 별도 실행. PostgreSQL API 회귀는 작성만 했다.
+- 백엔드 main 48056e1 기준 compare에서 behind=0. PR mergeability는 확인 시점에 false 또는 REST unknown으로 표시되어 최종 병합 가능 여부를 확정하지 않는다. 기존 gate/전체 앱 테스트가 아직 실행되지 않았으며 draft 유지. 실제 모델 A/B와 운영 배포 미실시.
 
 ## 통합 및 검증
 

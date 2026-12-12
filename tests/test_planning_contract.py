@@ -880,3 +880,23 @@ async def test_project_context_bounds_goal_projection_and_counts_only_live_sessi
     assert context["goals"][0]["original_request_run_id"]
     assert "history" not in context["goals"][0]
     assert "original_request" not in context["goals"][0]
+
+
+async def test_manage_work_omits_unused_pms_completion_for_older_backends(monkeypatch):
+    from ttakkari.orchestrator import mcp_server
+
+    payloads = []
+
+    async def capture(method, route, payload):
+        assert (method, route) == ("POST", "/work")
+        payloads.append(payload)
+        return "{}"
+
+    monkeypatch.setattr(mcp_server, "_call", capture)
+    await mcp_server.manage_work()
+    await mcp_server.manage_work("checkpoint", state=state())
+    disposition = {"revision": "a" * 64, "remaining": []}
+    await mcp_server.manage_work("checkpoint", state=state(), pms_completion=disposition)
+
+    assert all("pms_completion" not in request for request in payloads[:2])
+    assert payloads[2]["pms_completion"] == disposition

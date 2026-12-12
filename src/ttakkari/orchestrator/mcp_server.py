@@ -1300,10 +1300,13 @@ async def manage_work(operation: Literal["get", "checkpoint"] = "get", revision:
     result is observed. For GitHub Actions test requirements, include the run ID and observe
     gh run view ID --json databaseId,status,conclusion,jobs with a successful test step. Other claims that
     cannot be checked are kept as unverified. Evidence strings are assertions, not receipts."""
-    return await _call("POST", "/work", {"operation": operation, "revision": revision, "state": state,
-                                         "confirm_original_items": confirm_original_items,
-                                         "original_item_dispositions": original_item_dispositions or [],
-                                         "pms_completion": pms_completion})
+    payload = {"operation": operation, "revision": revision, "state": state,
+               "confirm_original_items": confirm_original_items,
+               "original_item_dispositions": original_item_dispositions or []}
+    # Existing MCP processes can outlive a backend cutover or rollback.
+    if pms_completion is not None:
+        payload["pms_completion"] = pms_completion
+    return await _call("POST", "/work", payload)
 
 
 @orchestrator_tool

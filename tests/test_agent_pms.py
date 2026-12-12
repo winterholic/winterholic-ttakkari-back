@@ -696,3 +696,29 @@ async def test_source_context_bad_fields_return_exact_retry_example(client, auth
     assert (await call(client, h, "get_context", project_id=pid))["total"] == 0
     result = await call(client, h, "record_context", project_id=pid, data={"entries": [{**base, "commit": "a" * 40}]})
     assert result["recorded"] == 1
+
+
+async def test_context_search_retained_evidence_and_kind_paging(client, auth, make_dir):
+    h = await agent(client, auth, make_dir)
+    pid = (await call(client, h, "create_project", data={"name": "handoff lookup"}))["id"]
+    receipt = await call(client, h, "record_context", project_id=pid, data={"entries": [
+        {"kind": "validation", "text": "SDK check", "evidence": "fixture-receipt-123"},
+        {"kind": "hypothesis", "text": "scheduler", "evidence": "fixture-receipt-456"},
+        {"kind": "validation", "text": "runtime check", "evidence": "fixture-receipt-789"},
+        {"kind": "finding", "text": "unrelated", "evidence": "other-file"},
+    ]})
+    default = await call(client, h, "get_context", project_id=pid)
+    assert "matched" not in default and default["total"] == 4
+    query = {"q": "FIXTURE-RECEIPT", "kind": "validation", "limit": 1}
+    first = await call(client, h, "get_context", project_id=pid, data=query)
+    assert first["search_scope"] == "retained_entries" and first["matched"] == 2
+    assert first["entries"][0]["evidence"] == "fixture-receipt-789"
+    assert first["next_offset"] == 1 and first["total"] == 4
+    second = await call(client, h, "get_context", project_id=pid,
+                        data={**query, "offset": first["next_offset"]})
+    assert second["entries"][0]["evidence"] == "fixture-receipt-123"
+    assert second["next_offset"] is None
+    exact = await call(client, h, "get_context", project_id=pid, data={"q": receipt["entry_ids"][1]})
+    assert exact["matched"] == 1 and exact["entries"][0]["kind"] == "hypothesis"
+    missing = await call(client, h, "get_context", project_id=pid, data={"q": "nonexistent"})
+    assert missing["matched"] == 0 and missing["entries"] == [] and missing["next_offset"] is None

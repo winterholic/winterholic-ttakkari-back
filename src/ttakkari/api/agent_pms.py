@@ -60,8 +60,11 @@ class DashboardQuery(BaseModel):
 
 
 class ContextQuery(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     limit: int = Field(default=6, ge=1, le=20)
     offset: int = Field(default=0, ge=0)
+    q: str | None = Field(default=None, min_length=1, max_length=200)
+    kind: memory.ContextKind | None = None
 
 
 class EmptyData(BaseModel):
@@ -147,7 +150,14 @@ async def manage(body: PmsIn, sid: AgentSession, db: Db, request: Request) -> An
     project = await pms._project(db, project_id)
     if op == "get_context":
         query = _data(ContextQuery, data)
-        result = await memory.view(db, project, limit=query.limit, offset=query.offset)
+        result = await memory.view(db, project, limit=query.limit, offset=query.offset,
+                                   q=query.q, kind=query.kind)
+        if query.q is not None or query.kind is not None:
+            # A targeted handoff lookup must retain exact evidence locators.
+            if len(json.dumps(result, ensure_ascii=False)) > 16000:
+                raise svc.bad("Context response is too large; narrow q or limit. No evidence was truncated.",
+                              "context_page_too_large")
+            return result
         return fit(result, 16000)
     if op == "record_context":
         return await memory.append(db, project_id, _data(memory.ContextBatch, data), sid)

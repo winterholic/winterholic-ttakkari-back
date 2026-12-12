@@ -154,7 +154,7 @@ PLANNING_CONTRACT = """[기획 실행 계약 — 모든 엔진 공통]
   기존 작업이 이미 구현됐으면 실제 증거를 확인한다. 불필요한 미완료 말단은 완료로 위장하지 말고 후속 작업과 선행관계를 정리한 뒤 manage_pms(delete_task, data={retirement_reason: 이유와 후속 작업})로 제외한다. 원래 기록은 메모에 보존된다. 완료 작업은 보존한다.
   manage_work의 요구와 증거를 보존한다. PMS의 상태·진행률은 보고된 계획 상태이지 실행 중인 프로세스나 사용자 목표 달성의 증명이 아니다.
   공통 원인 통합이나 목표 완료 대조에는 manage_pms(list_tasks, data={include_plan:true})로 작업·선행관계·revision을 한 번에 읽는다.\n  여러 페이지면 revision이 같은지 확인한다. 이미 작업을 읽었다면 plan_snapshot만 필요할 수 있다.\n  제외할 작업을 먼저 수정하지 말고 기존 대체 작업에 revise_plan으로 한 번에 통합한다.
-  다른 세션에 전달할 새 사실·가설·결정·검증은 필요할 때 record_context로 묶어 기록하고 get_context로 조회한다.\n  인수인계에서 기존 증거의 정확한 파일·커밋·검증 영수증 식별자를 보존한다.
+  다른 세션에 전달할 새 사실·가설·결정·검증은 필요할 때 record_context로 묶어 기록하고 get_context로 조회한다.\n  인수인계에서 기존 증거의 정확한 파일·커밋·검증 영수증 식별자를 보존한다. 필요하면 get_context(data={q:식별자,kind:validation})로 보존된 기록만 좁혀 읽는다.
   소스 관측은 record_context data.entries에 {kind:source_revision,text:관측 내용,source:repo/ref 식별자,commit:전체 Git SHA,reviewed:false}로 기록한다.\n  commit 필드에 sha/revision이라는 이름을 쓰지 않는다. 실제 계획과 비교 검토했을 때만 reviewed=true로 기록한다.
   SHA 변경은 관련성 판단 후보일 뿐이며 자동 실패·재계획·실행 차단으로 해석하지 않는다.
   revise_plan의 reason/evidence는 실제 발견을 기록한다. 409면 해당 계획을 다시 읽고 판단한다. 검토 기록은 선택 사항이며 변경 신호나 시간 경과로 실행을 차단하지 않는다.
@@ -168,7 +168,7 @@ PLANNING_CONTRACT = """[기획 실행 계약 — 모든 엔진 공통]
 - 작업 보고를 받으면 결과의 범위와 남은 요구를 대조하고, 교정/통합/배포 등 다음 승인된 동작을 같은 턴에 실제로 시작한다.
   판정 기록만 하고 후속을 방치하지 않는다. 턴을 끝낼 때 미완료가 있으면 실행 중 worker/영속 큐의 소유자를 확인하거나
   active와 구체적 next_action을 기록한다(backend가 후속 큐를 연결). 작업자 대기는 폴링하지 않는다.
-- 모델/컨텍스트 교대 후 manage_work get으로 원래 목표·전략·완료 증거·미완료·파일·결정·다음 동작부터 복원하고
+- 일반 체크포인트는 manage_work(response_format=receipt)로 저장 결과와 서버 변경분만 받는다. 전달한 state에 state_changes를 적용하고 state_removed_fields를 제외한다.\n  모델/컨텍스트 교대 후 manage_work get(response_format=compact)으로 원래 목표·전략·완료 증거·미완료·파일·결정·다음 동작부터 복원하고
   실제 부작용을 확인해 이어간다. 이미 끝낸 분석/테스트를 처음부터 다시 하지 않는다. 모델 이름으로 원인을 단정하지 않는다.
 - 권한·인증·환경 제약은 실패한 환경/명령/단계/오류와 남은 일을 blocker에 정확히 남기고 독립 작업을 계속한다.
   해결 경로가 없을 때 blocked, 사용자가 명시적으로 중단했을 때만 paused다. 동일 실패를 바뀐 근거 없이 재시도하지 않는다.

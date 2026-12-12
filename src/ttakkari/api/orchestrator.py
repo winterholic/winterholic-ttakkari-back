@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
 
 from ttakkari.api.deps import Db
-from ttakkari.api.pms import TaskIn, _project, _task_response
+from ttakkari.api.pms import TaskIn, _task_response
 from ttakkari.api.sessions import ACTIVE, queue_run
 from ttakkari.audit import record
 from ttakkari.config import get_settings
@@ -42,6 +42,7 @@ from ttakkari.models import (
 )
 from ttakkari.orchestrator import work
 from ttakkari.orchestrator.runtime import OrchestratorSession
+from ttakkari.pms import adaptive
 from ttakkari.pms import service as pms_svc
 from ttakkari.runs import (
     code_map,
@@ -1010,7 +1011,7 @@ async def pms_projects(sid: OrchestratorSession, db: Db, q: str | None = None) -
 async def create_pms_task(pid: uuid.UUID, body: TaskIn, sid: OrchestratorSession, db: Db) -> dict:
     """작업자를 배정하지 않고 Claude 초기화 후 처리할 일을 PMS WBS 에 등록한다."""
     await _orchestrator(db, sid)
-    project = await _project(db, pid)
+    project = await adaptive.lock_project(db, pid)
     tasks = await pms_svc.load_tasks(db, pid)
     if len(tasks) >= pms_svc.MAX_TASKS:
         raise pms_svc.bad(f"작업은 프로젝트당 {pms_svc.MAX_TASKS}개까지예요.", "too_many")

@@ -432,3 +432,40 @@ async def test_adaptive_plan_rejects_cycles_and_preserves_done_work(client, auth
     assert (await call(client, h, "plan_snapshot", project_id=pid)) == snapshot
     assert not (await call(client, h, "list_notes", project_id=pid))["notes"]
     assert len((await call(client, h, "list_tasks", project_id=pid))["tasks"]) == 4
+
+
+async def test_project_memory_shared_reports_and_source_revision_signals(client, auth, make_dir):
+    h = await agent(client, auth, make_dir)
+    other = await agent(client, auth, make_dir)
+    pid = (await call(client, h, "create_project", data={"name": "memory"}))["id"]
+    source = "owner/repo@refs/heads/main"
+    first = {"kind": "source_revision", "text": "reviewed plan", "source": source,
+             "commit": "a" * 40, "reviewed": True}
+    entries = [{"kind": "finding", "text": "shared cause", "evidence": "src/a.py"},
+               {"kind": "hypothesis", "text": "possible race"}, first]
+    result = await call(client, h, "record_context", project_id=pid, data={"entries": entries})
+    assert result["recorded"] == 3
+    page = await call(client, other, "get_context", project_id=pid, data={"limit": 2})
+    assert [e["kind"] for e in page["entries"]] == ["source_revision", "hypothesis"]
+    assert page["next_offset"] == 2
+    assert page["sources"][0]["health"] == "matches"
+    await call(client, other, "record_context", project_id=pid, data={"entries": [
+        {**first, "commit": "b" * 40, "reviewed": False},
+        {**first, "source": "owner/repo@refs/heads/feature", "commit": "c" * 40, "reviewed": False}]})
+    page = await call(client, h, "get_context", project_id=pid)
+    signals = {s["source"]: s for s in page["sources"]}
+    assert signals[source]["health"] == "revision_changed"
+    assert signals["owner/repo@refs/heads/feature"]["health"] == "unreviewed"
+    await call(client, h, "record_context", project_id=pid,
+               data={"entries": [{**first, "commit": "b" * 40}]})
+    await call(client, h, "create_task", project_id=pid, data={"title": "new approach"})
+    page = await call(client, h, "get_context", project_id=pid)
+    assert next(s for s in page["sources"] if s["source"] == source)["health"] == "plan_changed"
+    response = await client.post("/api/agent/pms", headers=h, json={
+        "operation": "record_context", "project_id": pid,
+        "data": {"entries": [first, {"kind": "source_revision", "text": "missing SHA"}]}})
+    assert response.status_code == 422
+    assert (await call(client, h, "get_context", project_id=pid))["total"] == 6
+    dashboard = await client.get(f"/api/pms/projects/{pid}/dashboard?include_context=true", headers=auth)
+    assert dashboard.status_code == 200, dashboard.text
+    assert dashboard.json()["memory"]["total"] == 6

@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ttakkari.audit import record
-from ttakkari.models import AppSetting, PmsNote, PmsProject, PmsTask, utcnow
+from ttakkari.models import AppSetting, AuditLog, PmsNote, PmsProject, PmsTask, utcnow
 from ttakkari.pms import service as svc
 
 
@@ -111,9 +111,11 @@ async def revise(db: AsyncSession, pid: uuid.UUID, body: PlanRevisionIn, actor: 
     gone_str = {str(i) for i in gone}
     # Preserve the original task and dependency context, even when rewiring.
     notes: list[PmsNote] = []
+    originals: list[dict[str, Any]] = []
     if gone:
         for ident in body.retire_ids:
             original = svc.task_out(nodes[ident], svc.today_kst())
+            originals.append(original)
             notes.append(_note(pid, "계획 제외: " + nodes[ident].task.title,
                                body.reason + "\n" + body.evidence + "\n" +
                                json.dumps({"task": original, "replacement_id": str(replacement) if replacement else None},
@@ -177,8 +179,28 @@ async def revise(db: AsyncSession, pid: uuid.UUID, body: PlanRevisionIn, actor: 
     else:
         row.value = review
     record(db, actor=actor, action="pms.plan.revise", target_type="pms_project", target_id=pid,
-           detail={"retired_ids": review["retired_ids"], "replacement_id": review["replacement_id"],
-                   "note_ids": review["note_ids"], "session_id": review["session_id"]})
+           detail={**review, "previous_revision": previous["revision"], "revision": write_rev,
+                   "retired_tasks": originals, "rewired": rewired})
     await db.commit()
     return {"revision": write_rev, "plan_revision": plan_rev, "health": "reviewed",
             "last_review": review, "task_total": len(remaining)}
+
+
+async def recent_revisions(db: AsyncSession, pid: uuid.UUID) -> dict[str, Any]:
+    """Audit-backed successful adaptive revisions, independent of editable notes."""
+    rows = list(await db.scalars(select(AuditLog).where(
+        AuditLog.target_type == "pms_project", AuditLog.target_id == str(pid),
+        AuditLog.action.in_(("pms.plan.revise", "pms.plan.retire")), AuditLog.outcome == "ok",
+    ).order_by(AuditLog.id.desc()).limit(21)))
+    entries = []
+    for row in rows[:20]:
+        detail = row.detail
+        entries.append({
+            "id": str(row.id), "at": row.at.isoformat(), "actor": row.actor,
+            "action": row.action, "reason": detail.get("reason"), "evidence": detail.get("evidence"),
+            "revision": detail.get("revision"), "previous_revision": detail.get("previous_revision"),
+            "retired_ids": detail.get("retired_ids", []), "replacement_id": detail.get("replacement_id"),
+            "retired_titles": [t["title"] for t in detail.get("retired_tasks", [])],
+            "rewired_count": len(detail.get("rewired", [])), "note_ids": detail.get("note_ids", []),
+        })
+    return {"entries": entries, "has_more": len(rows) > 20}

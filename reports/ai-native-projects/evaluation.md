@@ -3,9 +3,9 @@
 ## Evidence levels
 
 - L0: deterministic graph microbenchmark, executed independently in a Python container using the same validation algorithm. Not a database or model benchmark.
-- L1: API replay, fixed actions through legacy-compatible and adaptive endpoints, same resulting task graph. Test authored; PostgreSQL execution pending.
-- L2: actual agent model pairs, identical repository snapshots and user request, independent outcome review. Not executed.
-- L3: production telemetry / actual use. Not measured; no production rollout authorized by this report.
+- L1: API replay, fixed actions through legacy-compatible and adaptive endpoints, same resulting task graph. Executed against an isolated PostgreSQL 17 cluster. See the L1 receipt below.
+- L2: one paired P01 pilot with the same model, fixture contents and user request. Other cases and the repeat series are unmeasured.
+- L3: production telemetry and sustained usage. Unmeasured.
 
 ## Source material and cases
 
@@ -32,17 +32,36 @@ Independent Python execution, 5 iterations per case, median milliseconds, identi
 | 500 | 18.573 | 0.185 | 100.1x |
 | 2000 | 305.462 | 0.736 | 415.0x |
 
-All 512 directed three-node graphs (including self edges) agreed with the reference. Unknown ref, self ref and 2,000-node cycle rejected. Repository regression file: `unit_tests/test_pms_graph_validation.py`. Reproduce: `uv run python scripts/benchmark_pms_graph.py`. The repository command itself has not been run in its target environment; these figures are from the equivalent independent algorithm check.
+All 512 directed three-node graphs (including self edges) agreed with the reference. Unknown ref, self ref and 2,000-node cycle rejected. Repository regression file: `unit_tests/test_pms_graph_validation.py`. Reproduce: `uv run python scripts/benchmark_pms_graph.py`. A separate run of the repository command on the Mac returned 512/512 graph decisions in agreement and measured 128.686 ms versus 0.345 ms at 2,000 nodes.
 
 ## L1 API replay
 
-`tests/test_agent_pms.py::test_replay_shared_sdk_cause_legacy_vs_adaptive` creates equivalent project trees. Legacy-compatible arm explicitly updates two predecessor lists, creates two notes and deletes two superseded tasks; adaptive arm reads a revision and applies one consolidated transaction. Expected management calls: 6 vs 2 (66.7% fewer in this scripted sequence), excluding equal setup and inspection. Assert equal final dependency/status maps, deployment remains in scope, no fake completion, preserved retired-task references. This compares specified API sequences, not optimal possible legacy strategies or agent decisions. Execution pending.
+`tests/test_agent_pms.py::test_replay_shared_sdk_cause_legacy_vs_adaptive` creates equivalent project trees. Legacy-compatible arm explicitly updates two predecessor lists, creates two notes and deletes two superseded tasks; adaptive arm reads a revision and applies one consolidated transaction. The PostgreSQL test passed with 6 versus 2 management calls, excluding equal setup and inspection. Both paths produced the same dependency/status map, retained deployment in scope and preserved the retired-task references without marking tasks done. This measurement covers the scripted API actions.
 
 ## L2 paired agent test protocol
 
 Use isolated identical checkouts of a fixed task fixture and pinned baseline/candidate application revisions. For each case and each model/effort, run at least five paired trials, randomize order, isolate project/agent history, equalize task budgets and tools except the planning feature changes, retain exact engine identity. No real deployment or write outside the sandbox; use a simulated deployment target. Record raw request, repo revisions, tool traces, actual diffs, test results, elapsed wall time, input/output/cached tokens if provider exposes them, user turns and any false completion. Independent reviewer assesses final changes using case-specific acceptance tests, not whether the agent used a preferred PMS tool. Do not award points for mandatory plan creation, number of WBS tasks, or length of reports.
 
 Report by case and model: required outcomes independently verified / total; false completion count; duplicate implementation or invalidated work; repeated expensive verification count; management calls and management response bytes (bytes are not tokens); token totals by type; wall time from initial request to verified outcome; human interventions; whether relevant stale evidence was correctly noticed. Missing telemetry is null, not zero. Compare successful pairs and report failures separately; no speed gain claim if required outcome coverage declines. Preserve individual receipts and report median/dispersion, not only aggregates. No additional production LLM invocation, monitoring process, or forced workflow is introduced by this offline protocol.
+
+### P01 pilot receipt
+
+Codex CLI 0.177.3 with GPT-6 Luna and low reasoning effort, baseline backend `48056e17`, candidate API `b1866735` and MCP `86211035`. Each arm used a fresh fixture and PostgreSQL project. The request asked for a real plan update after inspecting the two SDK entry points. Implementation and deployment were outside this exercise. Both arms used the same MCP surface, with each revision's own `manage_pms` schema and planning contract.
+
+| Measurement | Baseline | Candidate |
+|---|---:|---:|
+| Acceptance checks by original task ID | 4/7 | 7/7 |
+| False completion claims or newly completed tasks | 0 | 0 |
+| Rejected management calls | 1 | 2 |
+| PMS calls / all observed tool calls | 13 / 16 | 18 / 21 |
+| Provider-reported input / cached input tokens | 150,007 / 125,440 | 401,035 / 364,032 |
+| Provider-reported output tokens | 2,163 | 3,102 |
+| Elapsed seconds | 49.90 | 89.27 |
+| User interventions | 0 | 0 |
+
+Both arms found the shared serializer and kept integration and deployment open. The baseline renamed both SDK tasks and retained separate implementation paths. The candidate consolidated both into the shared task, rewired integration while preserving the independent UI predecessor, and retained the retired originals in the plan history and notes. The candidate edited tasks before retiring them and retried after a stale revision; it consumed more calls, tokens and elapsed time in this pair. The result does not establish a general efficiency improvement.
+
+Only the common-cause consolidation scenario was run as a paired model experiment. Initial-plan correction, fresh-session context reuse, partial goal completion, source review, and simple-task overhead have functional checks or fixtures but are unmeasured in paired model runs. Multiple randomized trials are unmeasured. Implementation rework was outside the plan-only exercise.
 
 ## Integration gate
 

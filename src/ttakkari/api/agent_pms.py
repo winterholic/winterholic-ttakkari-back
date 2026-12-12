@@ -15,7 +15,7 @@ from ttakkari.api.deps import Db
 from ttakkari.audit import record
 from ttakkari.oplog.limits import clamp_chars, fit
 from ttakkari.orchestrator.runtime import OrchestratorSession as AgentSession
-from ttakkari.pms import PmsOperation, adaptive
+from ttakkari.pms import PmsOperation, adaptive, memory
 from ttakkari.pms import service as svc
 
 router = APIRouter(prefix="/api/agent/pms", tags=["agent"])
@@ -55,6 +55,11 @@ class TaskQuery(BaseModel):
 
 class DashboardQuery(BaseModel):
     today: date | None = None
+
+
+class ContextQuery(BaseModel):
+    limit: int = Field(default=6, ge=1, le=20)
+    offset: int = Field(default=0, ge=0)
 
 
 class EmptyData(BaseModel):
@@ -142,6 +147,12 @@ async def manage(body: PmsIn, sid: AgentSession, db: Db, request: Request) -> An
     else:
         project_id = _required(body.project_id, "project_id")
     project = await pms._project(db, project_id)
+    if op == "get_context":
+        query = _data(ContextQuery, data)
+        result = await memory.view(db, project, limit=query.limit, offset=query.offset)
+        return fit(result, 16000)
+    if op == "record_context":
+        return await memory.append(db, project_id, _data(memory.ContextBatch, data), sid)
     if op == "plan_snapshot":
         _data(EmptyData, data)
         return await adaptive.snapshot(db, project)

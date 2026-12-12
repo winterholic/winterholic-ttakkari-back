@@ -401,6 +401,16 @@ async def test_adaptive_plan_review_and_atomic_consolidation(client, auth, make_
     notes = (await call(client, h, "list_notes", project_id=pid))["notes"]
     assert len(notes) == 3
     assert set(changed["last_review"]["note_ids"]) == {n["id"] for n in notes}
+    for note in notes:
+        await call(client, h, "delete_note", item_id=note["id"])
+    dashboard = await client.get(f"/api/pms/projects/{pid}/dashboard?include_context=true", headers=auth)
+    history = dashboard.json()["plan_history"]["entries"]
+    assert history[0]["retired_titles"] == ["old A", "old B"]
+    assert history[0]["reason"] == "common cause"
+    assert history[0]["rewired_count"] == 2
+    assert history[0]["revision"] == changed["revision"]
+    assert history[1]["retired_ids"] == []
+
 
     await call(client, h, "update_task", item_id=replacement, data={"title": "changed strategy"})
     latest = await call(client, h, "plan_snapshot", project_id=pid)

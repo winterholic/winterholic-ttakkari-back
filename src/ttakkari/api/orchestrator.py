@@ -1039,8 +1039,9 @@ async def create_pms_task(pid: uuid.UUID, body: TaskIn, sid: OrchestratorSession
     siblings.insert(index, task)
     pms_svc.resequence(siblings)
     await db.flush()
+    result = {"project": {"id": project.id, "name": project.name}, **await _task_response(db, task)}
     await db.commit()
-    return {"project": {"id": project.id, "name": project.name}, **await _task_response(db, task)}
+    return result
 
 
 def _schedule_out(s: Any) -> dict[str, Any]:

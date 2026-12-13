@@ -102,7 +102,7 @@ Commit 3776ae5: both push and PR CI installed Python/locked dependencies and Pos
 ### 3. 같은 공급자 다중 계정 교차 오염
 - 합성 Codex 2개 계정의 spawn 기록에서 `CODEX_HOME` 해시가 계정마다 달랐고(56b2bced, d702fabd), 한 계정 요청이 다른 계정의 CODEX_HOME으로 spawn한 사례는 0건(실측, 총 7회).
 - 합성 Claude 2개는 계정마다 키체인 항목 조회가 한 번씩만 발생했다(`security` 호출 2회).
-- 실계정 교차 오염은 **미확인**. 단서 하나: 운영 구버전 캐시에서 Claude `890cf835`(전용 config_dir)와 `ed2caf7f`(기본 `~/.claude`, 비활성)의 창 값과 측정 연령이 같다. 같은 로그인이라 같은 값일 수 있고 캐시 키 공유일 수도 있어 확인 필요(V2 아님).
+- 실계정 교차 오염은 **미확인**이지만, 운영 구버전 캐시의 Claude `890cf835`·`ed2caf7f` 동일 값 의심은 **캐시 키 공유 결함이 아니라 같은 로그인**으로 판정했다. 근거: 두 계정의 로그인 라벨이 같고(운영 읽기 전용 API, 해시 비교만), 측정 시각이 10.8초 다르며 창 초기화 시각도 1초 다르다(별도 조회 2회, 캐시 공유였다면 시각이 같다). 캐시 키는 구버전·V2 모두 계정 id(`_cache`·`_stream`, `usage.py`)라 config_dir이 달라도 섞이지 않고, `unit_tests/test_usage_claude_cache_isolation.py` 5개로 고정했다(앞 보고의 "초 단위까지 같다"는 분 단위 반올림 값을 잘못 읽은 것으로 정정).
 
 ### 4. 프로세스 누수와 중복 호출(합성 계정, 실측)
 | 시나리오 | 요청 | CLI spawn | 갱신 전→후 자손 프로세스 | 비고 |

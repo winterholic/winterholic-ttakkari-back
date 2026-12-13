@@ -15,7 +15,7 @@ uv run --locked python -m pytest -q --timeout=60 \
   unit_tests/test_usage_alerts.py unit_tests/test_codex_subscription_client.py \
   unit_tests/test_subscription_policy.py unit_tests/test_antigravity_account_isolation.py \
   unit_tests/test_antigravity_subscription.py unit_tests/test_muse_usage.py \
-  unit_tests/test_copilot_usage.py || status=1
+  unit_tests/test_copilot_usage.py unit_tests/test_usage_claude_cache_isolation.py || status=1
 # Integration suite uses fake agents, an isolated temporary home and pg_sandbox.
 uv run --locked python -m pytest -q --timeout=120 \
   tests/test_usage_collector.py tests/test_usage_refresh_queue.py \

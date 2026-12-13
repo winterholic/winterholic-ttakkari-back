@@ -6,6 +6,7 @@ outcomes: a crash after that marker never replays the model request.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -143,12 +144,61 @@ async def notify_result(account_id: uuid.UUID, cycle: int, outcome: dict) -> Non
         log.warning("subscription notification failed: %s", type(exc).__name__)
 
 
+_codex_reads: dict[tuple[uuid.UUID, str | None, object], asyncio.Task[usage.Usage]] = {}
+_codex_auth_retry_at: dict[tuple[uuid.UUID, str | None, object], float] = {}
+
+
+async def observe_codex(account_id: uuid.UUID, config_dir: str | None) -> usage.Usage:
+    """Share read-only RPCs between the collector and the activation timer."""
+    generation = usage.account_generation(account_id)
+    # Obsolete generations must not accumulate auth retry records indefinitely.
+    for old in list(_codex_auth_retry_at):
+        if old[0] == account_id and old[2] is not generation:
+            _codex_auth_retry_at.pop(old, None)
+    key = (account_id, config_dir, generation)
+    task = _codex_reads.get(key)
+    if task is None:
+        async def run() -> usage.Usage:
+            import time
+
+            started_at = time.time()
+            try:
+                async with asyncio.timeout(70.0):
+                    observed = await read_usage(config_dir)
+                    if (observed.login == "missing"
+                            and usage.generation_current(account_id, generation)
+                            and started_at - _codex_auth_retry_at.get(key, 0.0) >= usage.LOGIN_REFRESH_GAP):
+                        _codex_auth_retry_at[key] = started_at
+                        # CLI-owned auth refresh, never a model turn.
+                        observed = await read_usage(config_dir, refresh_token=True)
+            except TimeoutError:
+                observed = usage.Usage(error="Codex subscription observation timeout")
+            if not usage.generation_current(account_id, generation):
+                return usage.Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
+            from dataclasses import replace
+            observed = replace(observed, read_started_at=started_at, read_profile=("codex", config_dir))
+            usage.publish_live_observation(account_id, observed, generation=generation, started_at=started_at)
+            # The activation policy must inspect the actual RPC result, never a
+            # retained historical value on failure.
+            return observed
+
+        task = asyncio.create_task(run())
+        _codex_reads[key] = task
+
+        def done(finished: asyncio.Task[usage.Usage]) -> None:
+            if _codex_reads.get(key) is finished:
+                del _codex_reads[key]
+            if not finished.cancelled() and finished.exception() is not None:
+                log.warning("Codex observation failed: %s", type(finished.exception()).__name__)
+
+        task.add_done_callback(done)
+    return await asyncio.shield(task)
+
+
 async def _observe(account_id, engine, config_dir):
     if engine == "antigravity":
         return await usage.usage_for(account_id, engine, config_dir, refresh=True)
-    observed = await read_usage(config_dir)
-    usage.publish_live_observation(account_id, observed)
-    return observed
+    return await observe_codex(account_id, config_dir)
 
 
 async def check(account_id: uuid.UUID, *, now: float, schedule_id: str | None = None,

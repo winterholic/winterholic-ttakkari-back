@@ -24,7 +24,7 @@ from ttakkari.audit import record
 from ttakkari.broker.policy import is_within
 from ttakkari.config import get_settings
 from ttakkari.models import AppSetting, EngineAccount, utcnow
-from ttakkari.runs import profiles
+from ttakkari.runs import profiles, usage_health
 from ttakkari.runs import usage as usage_mod
 from ttakkari.runs.manager import manager
 from ttakkari.security.auth import User, client_ip
@@ -165,7 +165,8 @@ def _login_lost(a: EngineAccount) -> bool:
     if profiles.auth_failed(a.id):
         return True
     cached = usage_mod.cached(a.id)
-    return bool(cached and cached.error and any(m in cached.error for m in _LOGIN_LOST_MARKERS))
+    return bool(cached and (cached.login == "missing" or
+                            (cached.error and any(m in cached.error for m in _LOGIN_LOST_MARKERS))))
 
 
 def _out(a: EngineAccount) -> AccountOut:
@@ -387,6 +388,8 @@ class AccountUsageOut(BaseModel):
     execution_enabled: bool = True
     # 새 값을 읽는 조회가 아직 진행 중(요청 시간 초과로 마지막 값을 대신 준 경우 포함).
     refreshing: bool = False
+    collection: usage_health.Health | None = None
+    freshness: str | None = None
 
 
 # 느린 공급자(Muse·Antigravity 하위 프로세스) 하나가 응답 전체를 붙잡지 않게 요청당 기다리는 한도.
@@ -457,9 +460,9 @@ def _usage_out(i: int, a: EngineAccount, work_rank: dict[uuid.UUID, int], u: usa
     ) if is_muse or u.source != "api" else False
     muse_current = not is_muse or usage_mod.muse_quota_current(u, now)
     is_agy = a.engine == "antigravity"
-    aged = u.updated_at is None or now - u.updated_at > get_settings().usage_stale_seconds
+    aged = u.updated_at is None or now - u.updated_at > usage_mod.freshness_seconds(a.engine)
     agy_expired = [w for w in u.windows if w.resets_at and w.resets_at <= now] if is_agy else []
-    stale = aged or has_expired_exhausted or not muse_current or bool(agy_expired) or ((is_agy or u.source == "copilot_sdk") and bool(u.error))
+    stale = aged or has_expired_exhausted or not muse_current or bool(agy_expired) or bool(u.error)
     valid_windows = [
         w for w in u.windows
         if not ((is_muse or u.source != "api") and w.resets_at and w.resets_at <= now
@@ -541,6 +544,68 @@ async def usage_cached(_: User, db: Db) -> list[AccountUsageOut]:
     ordered, work_rank = await _ordered_usage_accounts(db)
     return [_usage_out(i, a, work_rank, usage_mod.cached(a.id) or usage_mod.Usage(), refreshing=usage_mod.fetching(a.id))
             for i, a in ordered]
+
+
+class UsageSnapshotOut(BaseModel):
+    accounts: list[AccountUsageOut]
+    queue_enabled: bool
+
+
+@router.get("/usage/snapshot", response_model=UsageSnapshotOut)
+async def usage_snapshot(_: User, db: Db) -> UsageSnapshotOut:
+    """One snapshot for the whole screen. No provider reads or scheduling."""
+    from ttakkari.runs import usage_epoch, usage_queue
+
+    ordered, work_rank = await _ordered_usage_accounts(db)
+    requests = await usage_queue.pending(db)
+    health = await usage_health.load(db)
+    await usage_epoch.sync(db)
+    await db.commit()
+    now = time.time()
+    accounts = []
+    for i, a in ordered:
+        u = usage_mod.cached(a.id) or usage_mod.Usage()
+        saved = health.get(a.id)
+        h = saved[1] if saved and saved[0] == usage_health.fingerprint(a.engine, a.config_dir) else None
+        # A recent failed collection must remain visible after a restart even
+        # when the usage history contains only successful samples.
+        if h and h.outcome not in (None, "ok") and (h.last_attempt_at or 0) >= (u.updated_at or 0):
+            from dataclasses import replace
+            messages = {"auth": "로그인 확인 필요", "rate_limit": "공급자 요청 제한", "timeout": "사용량 조회 시간 초과",
+                        "unobserved": "새 사용량 미관측", "error": "최근 사용량 수집 실패"}
+            u = replace(u, error=u.error or messages[h.outcome],
+                        login="missing" if h.outcome == "auth" else u.login)
+        row = _usage_out(i, a, work_rank, u, refreshing=a.id in requests or usage_mod.fetching(a.id))
+        accounts.append(row.model_copy(update={"collection": h, "freshness": usage_health.freshness(
+            u.updated_at, now, profiles.is_on(a) or profiles.is_on(a, "work"))}))
+    return UsageSnapshotOut(accounts=accounts, queue_enabled=get_settings().usage_poll_seconds > 0)
+
+
+class UsageRefreshIn(BaseModel):
+    # None means all enabled accounts. An explicit list also permits a manual
+    # observation of a disabled account, without enabling it or its subscription.
+    ids: list[uuid.UUID] | None = Field(default=None, max_length=MAX_ACCOUNTS)
+
+
+@router.post("/usage/requests", status_code=202)
+async def request_usage_refresh(body: UsageRefreshIn, _: User, db: Db) -> dict:
+    """Reserve observations without waiting for a provider or running activation."""
+    from ttakkari import generation
+    from ttakkari.runs import usage_queue
+
+    if get_settings().usage_poll_seconds <= 0:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "사용량 수집기가 꺼져 있어요.")
+    rows = await profiles.accounts(db)
+    existing = {a.id for a in rows}
+    ids = list(dict.fromkeys(body.ids)) if body.ids is not None else [
+        a.id for a in rows if profiles.is_on(a) or profiles.is_on(a, "work")]
+    if set(ids) - existing:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "계정을 찾을 수 없어요.")
+    await usage_queue.enqueue(db, ids)
+    if ids:
+        await generation.wake(db)
+    await db.commit()
+    return {"accepted": ids}
 
 
 class AccountStatusOut(BaseModel):
@@ -681,9 +746,11 @@ async def subscription_action(account_id: uuid.UUID, action: Literal["refresh", 
 
 @router.patch("/{account_id}", response_model=AccountOut)
 async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: Db, request: Request) -> AccountOut:
-    a = await _get(db, account_id)
+    a = await db.get(EngineAccount, account_id, with_for_update=True)
+    if a is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "계정이 없습니다.")
     data = body.model_dump(exclude_unset=True)
-    muse_profile_changed = a.engine == "muse" and "config_dir" in data and data["config_dir"] != a.config_dir
+    profile_changed = "config_dir" in data and data["config_dir"] != a.config_dir
     if a.engine == "antigravity" and "config_dir" in data and data['config_dir'] != a.config_dir:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             "Antigravity managed profile paths cannot be reassigned or cleared.")
@@ -718,10 +785,16 @@ async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: 
     if revived:
         # 다시 켜면 한도 대기도 풀어 바로 쓰게 한다.
         profiles.clear_cooldown(a.id)
+    boundary = None
+    if profile_changed:
+        from ttakkari.runs import usage_epoch, usage_queue
+        await usage_health.discard(db, a.id)
+        await usage_queue.discard(db, a.id)
+        boundary = await usage_epoch.advance(db, a.id)
     record(db, action="account.update", target_type="account", target_id=a.id, detail=data, ip=client_ip(request))
     await _commit(db)
-    if muse_profile_changed:
-        usage_mod.forget(a.id)
+    if boundary is not None:
+        usage_mod.apply_invalidation(a.id, boundary)
     if revived:
         await manager.release_waiting()
     return _out(a)
@@ -729,12 +802,20 @@ async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: 
 
 @router.delete("/{account_id}", status_code=204)
 async def delete_account(account_id: uuid.UUID, _: User, db: Db, request: Request) -> None:
-    a = await _get(db, account_id)
+    a = await db.get(EngineAccount, account_id, with_for_update=True)
+    if a is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "계정이 없습니다.")
+    from ttakkari.runs import usage_epoch, usage_queue
+
+    await usage_queue.discard(db, account_id)
+    await usage_health.discard(db, account_id)
+    await usage_epoch.discard(db, account_id)
     await db.delete(a)
     profiles.clear_cooldown(account_id)
     record(db, action="account.delete", target_type="account", target_id=account_id, detail={"name": a.name},
            ip=client_ip(request))
     await db.commit()
+    usage_mod.forget(account_id, invalidate=True)
 
 
 @router.post("/reorder", response_model=list[AccountOut])
@@ -780,7 +861,8 @@ async def codex_reset(account_id: uuid.UUID, _: User, db: Db, request: Request) 
         # 한도가 풀렸으니 쉬던 계정을 바로 다시 쓴다.
         profiles.clear_cooldown(a.id)
         await manager.release_waiting()
-    usage_mod.forget(a.id)
+    if outcome == "reset":
+        usage_mod.forget(a.id, invalidate=True)
     record(db, action="account.codex_reset", target_type="account", target_id=a.id,
            outcome="ok" if outcome in ("reset", "nothing_to_reset") else "error", detail={"outcome": outcome},
            ip=client_ip(request))
@@ -804,13 +886,13 @@ async def check_login(account_id: uuid.UUID, _: User, db: Db) -> AccountOut:
     a = await _get(db, account_id)
     if a.engine not in ("claude", "codex", "antigravity") or (a.engine == "antigravity" and a.config_dir):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "이 계정은 로그인 확인을 지원하지 않아요.")
-    profiles.clear_auth_failed(a.id)
     try:
         u = await asyncio.wait_for(usage_mod.usage_for(a.id, a.engine, a.config_dir, refresh=True),
                                    REFRESH_TIMEOUT.get(a.engine, 35.0))
     except TimeoutError:
         raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, "로그인 확인이 늦어지고 있어요. 잠시 뒤 다시 눌러 주세요.")
-    if u.windows and not u.error:
+    if u.windows and not u.error and u.source in ("api", "antigravity_cli"):
+        profiles.clear_auth_failed(a.id)
         await manager.release_waiting()  # 인증 때문에 멈췄던 Run 이 있으면 바로 다시 시도한다
     return _out(a)
 

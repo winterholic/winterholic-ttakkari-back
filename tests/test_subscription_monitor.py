@@ -137,25 +137,35 @@ async def test_set_off_cancels_activation_and_disabled_account_is_not_queried(mo
     assert (await m.check(aid, now=600))["status"] == "account_disabled"
 
 
-async def test_collector_delegates_codex_to_existing_persistent_scheduler(monkeypatch):
+async def test_collector_observes_codex_independently_of_activation_scheduler(monkeypatch):
     from ttakkari.runs.usage_collector import Collector
+    from ttakkari.runs.usage import Usage
     m, aid = monitor(), await account()
+    calls = []
 
-    async def forbidden(*args, **kwargs):
-        raise AssertionError("Codex must not be polled by the high-frequency collector")
+    async def observe(account_id, engine, config_dir):
+        calls.append((account_id, engine))
+        return Usage(error="fixture")
 
-    collector = Collector(fetch=forbidden)
+    collector = Collector(fetch=observe)
     await collector.tick(now=500)
     await collector.tick(now=600)
     state = await m.get_state(aid)
+    assert calls == [(aid, "codex")]
     assert state.get("schedule_id"), "Codex has no persistent reservation"
     assert state["next_check_at"] == 500
+    assert collector._state[aid].next_due > 600
 
 
 async def test_collector_repairs_a_failed_canonical_job_without_a_new_provider_poll():
     from ttakkari.runs.usage_collector import Collector
     m, aid = monitor(), await account()
-    collector = Collector()
+    from ttakkari.runs.usage import Usage
+
+    async def observe(*args):
+        return Usage(error="fixture")
+
+    collector = Collector(fetch=observe)
     await collector.tick(now=500)
     state = await m.get_state(aid)
     async with sessionmaker()() as db:
@@ -447,3 +457,26 @@ async def test_antigravity_dispatch_uses_its_own_quota_and_durable_fence(client,
     await asyncio.gather(m.check(aid, now=now), m.check(aid, now=now, manual_activation=True))
     assert len(sent) == 1
     assert (await m.get_state(aid))["last_result"]["status"] == "succeeded"
+
+
+async def test_codex_observation_shares_inflight_read_and_never_activates(monkeypatch):
+    import asyncio
+    from ttakkari.runs.usage import Usage
+    m, aid = monitor(), await account()
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def read(config_dir):
+        calls.append(config_dir)
+        entered.set()
+        await release.wait()
+        return Usage(error="fixture")
+
+    monkeypatch.setattr(m, "read_usage", read)
+    first = asyncio.create_task(m.observe_codex(aid, None))
+    await entered.wait()
+    second = asyncio.create_task(m.observe_codex(aid, None))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(first, second)
+    assert calls == [None]

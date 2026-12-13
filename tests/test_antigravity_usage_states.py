@@ -394,12 +394,13 @@ async def test_collector_reset_refetch_follows_backoff_while_failures_continue(c
         state = collector._state[account_id]
         assert state.failures == 1
         # 실패 중 유지된 값: 측정 뒤 5시간 창이 지났다.
-        usage._cache[account_id] = (t0, _observed(t0, _w("agy_gemini_models_5h", 60, int(t0 + 100)), age=-1))
-        await collector.tick(t0 + 150)
+        # 첫 실패 백오프는 1분이라 창 초기화(t0+25)와 확인 시각(t0+40)이 모두 그 안에 든다.
+        usage._cache[account_id] = (t0, _observed(t0, _w("agy_gemini_models_5h", 60, int(t0 + 25)), age=-1))
+        await collector.tick(t0 + 40)
         assert len(calls) == 1, "백오프 중에는 지난 창 때문에 다시 읽지 않는다"
         # 성공하면 지난 창은 새 값으로 바뀌고, 이후 지난 창이 다시 생기면 즉시 재조회한다.
         state.failures = 0
-        await collector.tick(t0 + 200)
+        await collector.tick(t0 + 55)
         assert len(calls) == 2
     finally:
         usage.forget(account_id)
@@ -427,3 +428,36 @@ async def test_agy_auth_or_timeout_message_is_not_login_lost(monkeypatch):
 
     monkeypatch.setattr(usage, "_agy_command", fake)
     assert (await usage._fetch_antigravity()).error != usage.AGY_LOGIN_LOST
+
+
+async def test_cancelled_agy_read_reaps_cli(monkeypatch):
+    import asyncio
+    entered = asyncio.Event()
+
+    class Process:
+        returncode = None
+        killed = False
+
+        async def communicate(self):
+            entered.set()
+            await asyncio.Event().wait()
+
+        def kill(self):
+            self.killed = True
+
+        async def wait(self):
+            self.returncode = -9
+            return self.returncode
+
+    proc = Process()
+
+    async def create(*args, **kwargs):
+        return proc
+
+    monkeypatch.setattr(usage.asyncio, "create_subprocess_exec", create)
+    task = asyncio.create_task(usage._agy_command("usage"))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert proc.killed and proc.returncode == -9

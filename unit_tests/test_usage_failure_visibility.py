@@ -124,6 +124,35 @@ async def test_rejected_token_with_remaining_lifetime_is_refreshed_once_and_retr
     assert state["refreshed"] == 1 and u.windows[0].percent == 3
 
 
+def test_retry_after_header_is_always_a_finite_bounded_number():
+    cap = usage.MAX_RETRY_AFTER_SECONDS
+    assert cap == 6 * 3600
+    assert usage._retry_after_seconds("120") == 120
+    # 400자리 숫자는 float() 에서 OverflowError 없이 inf 가 된다.
+    assert usage._retry_after_seconds("9" * 400) == cap
+    assert usage._retry_after_seconds("86400") == cap
+    assert usage._retry_after_seconds("inf") is None and usage._retry_after_seconds("nan") is None
+    assert usage._retry_after_seconds("²") is None  # 유니코드 숫자
+    # 먼 미래의 HTTP-date 도 상한으로 줄인다.
+    assert usage._retry_after_seconds("Fri, 31 Dec 9999 23:59:59 GMT") == cap
+    assert usage.bounded_retry_after(float("inf")) == cap
+    assert usage.bounded_retry_after(float("nan")) is None
+    assert usage.bounded_retry_after(-5.0) == 0.0
+
+
+async def test_huge_retry_after_header_yields_a_finite_deadline_and_message(monkeypatch):
+    async def oauth(_):
+        return _oauth("ok", 3600)
+
+    monkeypatch.setattr(usage, "_claude_oauth", oauth)
+    _mock_api(monkeypatch, lambda r: httpx.Response(429, headers={"retry-after": "9" * 400}, json={"error": {"message": "slow"}}))
+
+    u = await usage._fetch_claude("/x")
+
+    assert u.retry_after_seconds == usage.MAX_RETRY_AFTER_SECONDS
+    assert "inf" not in u.error and f"{int(usage.MAX_RETRY_AFTER_SECONDS)}초" in u.error
+
+
 async def test_rate_limited_response_is_reported_verbatim(monkeypatch):
     async def oauth(_):
         return _oauth("ok", 3600)
@@ -135,6 +164,7 @@ async def test_rate_limited_response_is_reported_verbatim(monkeypatch):
     u = await usage._fetch_claude("/x")
 
     assert u.error == "사용량 API 429: Rate limited. Please try again later. · 120초 뒤 재시도 가능"
+    assert u.retry_after_seconds == 120 and u.login is None
 
 
 async def test_refresh_attempts_are_spaced_per_account(monkeypatch):
@@ -238,6 +268,17 @@ async def test_collector_retries_at_once_when_a_run_leaves_a_newer_observation(m
         return {}
 
     monkeypatch.setattr(usage_collector, "sessionmaker", lambda: FakeSession)
+
+    async def no_requests(_db):
+        return {}
+
+    monkeypatch.setattr(usage_collector.usage_queue, "pending", no_requests)
+    monkeypatch.setattr(usage_collector.usage_health, "load", no_requests)
+
+    async def save_health(*args):
+        return True
+
+    monkeypatch.setattr(usage_collector.usage_health, "save", save_health)
     monkeypatch.setattr(profiles, "accounts", accounts)
     monkeypatch.setattr(profiles, "running_counts_async", counts)
     monkeypatch.setattr(profiles, "limited_until", lambda *_: None)
@@ -444,3 +485,94 @@ async def test_fresh_session_log_fallback_stays_clean_and_api_error_beats_empty_
 
     monkeypatch.setattr(usage, "codex_usage", lambda _d: usage.Usage(error="아직 따까리에서 쓴 기록이 없어요"))
     assert (await usage._codex_usage_or_log("/x")).error == "사용량 API 401(token_expired)"
+
+
+def test_fresh_lower_observation_supersedes_old_stream_exhaustion():
+    aid = uuid4()
+    usage.clear_cache()
+    now = time.time()
+    reset = int(now + 3600)
+    usage.remember_stream(aid, [usage.Window("five_hour", "5시간", 100, reset)])
+    assert usage.exhausted_until(aid) == reset
+    usage.publish_live_observation(aid, usage.Usage(
+        windows=[usage.Window("five_hour", "5시간", 10, reset)],
+        source="api", updated_at=time.time(), login="ok"))
+    assert usage.exhausted_until(aid) is None
+
+
+def test_live_failure_preserves_observation_and_newer_value_wins():
+    aid = uuid4()
+    usage.clear_cache()
+    prior = _old_sample(hours=0)
+    usage.publish_live_observation(aid, prior)
+    failed = usage.publish_live_observation(aid, usage.Usage(error="429", retry_after_seconds=120))
+    assert failed.windows == prior.windows and failed.updated_at == prior.updated_at
+    assert failed.retry_after_seconds == 120 and failed.error == "429"
+    late = usage.Usage(windows=[usage.Window("five_hour", "5시간", 99, None)],
+                       source="api", updated_at=prior.updated_at - 1)
+    usage.publish_live_observation(aid, late)
+    assert usage.cached(aid).windows == prior.windows
+
+
+async def test_account_invalidation_fences_running_read_and_old_database_sample(monkeypatch):
+    import asyncio
+
+    aid = uuid4()
+    usage.clear_cache()
+    entered, release = asyncio.Event(), asyncio.Event()
+    old = _old_sample()
+
+    async def read(config_dir):
+        if config_dir == "/old":
+            entered.set()
+            await release.wait()
+            return old
+        return usage.Usage(windows=[usage.Window("five_hour", "5시간", 7, None)],
+                           source="api", updated_at=time.time())
+
+    monkeypatch.setattr(usage, "_fetch_claude", read)
+    pending = asyncio.create_task(usage.usage_for(aid, "claude", "/old", refresh=True))
+    await entered.wait()
+    usage.forget(aid, invalidate=True)
+    usage.seed(aid, old, refresh=True)
+    assert usage.cached(aid) is None
+    fresh = await usage.usage_for(aid, "claude", "/new", refresh=True)
+    release.set()
+    stale = await pending
+    assert stale.error and not stale.windows
+    assert usage.cached(aid).windows == fresh.windows
+
+
+async def test_timeout_preserves_last_successful_window(monkeypatch):
+    import asyncio
+
+    aid = uuid4()
+    usage.clear_cache()
+    old = _old_sample()
+    usage.seed(aid, old)
+    monkeypatch.setitem(usage.FETCH_DEADLINE, "claude", 0.01)
+
+    async def hang(_config_dir):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(usage, "_fetch_claude", hang)
+    result = await usage.usage_for(aid, "claude", "/x", refresh=True)
+    assert result.error and result.windows == old.windows
+    assert result.updated_at == old.updated_at
+    assert not usage.fetching(aid)
+
+
+def test_late_epoch_sync_keeps_proven_new_profile_read_but_rejects_old_read():
+    aid = uuid4()
+    usage.clear_cache()
+    at = time.time()
+    new = usage.Usage(windows=[usage.Window("five_hour", "5시간", 12, None)], source="api",
+                      updated_at=at + 2, read_started_at=at + 1, read_profile=("claude", "/new"))
+    usage.publish_live_observation(aid, new)
+    usage.apply_invalidation(aid, at)
+    assert usage.cached(aid) == new
+    old = usage.Usage(windows=[usage.Window("five_hour", "5시간", 99, None)], source="api",
+                      updated_at=at + 3, read_started_at=at - 1, read_profile=("claude", "/old"))
+    assert usage.publish_live_observation(aid, old).error
+    assert usage.cached(aid) == new
+    usage.clear_cache()

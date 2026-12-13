@@ -767,3 +767,9 @@ GitHub 저장소 하나를 종합 품질로 평가한다. 전부 소유자 JWT�
 - 상세 응답: `{id, owner, repo, head_sha, mode, rubric_version, repo_type, status, stage?, result?, weighted_score, grade, llm_used, llm_model, evidence_chars, error, delta, created_at, finished_at}`. `result`는 완료 시에만 있고 `{repo_type, axes, items, weights, contributions, weaknesses(최대 3개, 항목별 보강안 포함), summary, ...}`다. 비용 표시용 `llm_used`·`llm_model`·`evidence_chars`가 항상 있다.
 - 등급: A+ 90, A 85, B+ 80, B 70, C 60, 그 아래 D. 하네스 파일이 하나도 없으면 `ai_harness` 축은 `na`(감점 아님).
 - 오류는 `{code,message}` 규약. 저장소 대상이 아니면 422 `invalid_target`, 목록에 없는 계정이면 404 `account_unavailable`, 상류 401은 앱 로그아웃 방지로 502 `gh_auth_expired`다. LLM 호출 실패는 실행 실패가 아니라 결정론 점수만으로 완료(`llm_used=false`)한다.
+
+### Usage snapshot and refresh requests (V2)
+- `GET /api/accounts/usage/snapshot` → `{accounts: AccountUsageOut[], queue_enabled: boolean}`. Read-only last observation and pending/refreshing state. No external provider fetch. `updated_at` remains the actual observation time.
+- `POST /api/accounts/usage/requests` with `{"ids": ["uuid", ...]}` (maximum 20) or `{}` (all enabled in either pool) → HTTP 202 `{"accepted": ["uuid", ...]}`. Explicit IDs may include disabled accounts. Repeated pending requests coalesce; the existing collector performs the read and acknowledges completion. No subscription activation or reset-credit consumption is requested. 404 unknown ID, 503 collector disabled. Poll the snapshot for completion; accepted is not measured. Existing sync endpoints remain compatible.
+
+Usage V2 snapshot rows optionally expose `collection` (last_attempt_at, last_success_at, next_due_at, retry_not_before, consecutive_failures, duration_ms, outcome) and `freshness` (`recent`, `delayed` >=2h, `critical` >=24h, `unknown`, `off`). Times are Unix seconds. These are collector diagnostics, not new quota measurements; no provider error payload or credentials in collection.

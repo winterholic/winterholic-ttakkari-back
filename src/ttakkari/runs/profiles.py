@@ -316,8 +316,9 @@ def reconcile_observed_cooldown(profile: Profile, *, observed_after: float) -> b
     """
     from ttakkari.runs import usage as usage_mod
     observation = usage_mod.cached(profile.id)
-    if (observation is None or observation.updated_at is None
-            or observation.updated_at <= observed_after or observation.error
+    if (auth_failed(profile.id) or observation is None or observation.updated_at is None
+            or observation.updated_at <= observed_after or observation.error or observation.login == "missing"
+            or observation.source not in {"api", "stream", "antigravity_cli", "muse_cli", "copilot_sdk"}
             or not (headroom := _usage_headroom(profile)) or headroom[0] <= 0):
         return False
     keys = {profile.id, profile.limit_key}
@@ -365,12 +366,12 @@ def _usage_headroom(profile: Profile, now: float | None = None) -> tuple[float, 
 
     now = time.time() if now is None else now
     u = usage_mod.cached(profile.id)
-    if u is None or not u.windows or u.updated_at is None or now - u.updated_at > get_settings().usage_stale_seconds:
+    if u is None or not u.windows or u.updated_at is None or now - u.updated_at > usage_mod.freshness_seconds(profile.engine):
         return None
     if profile.engine == 'muse' and not usage_mod.muse_quota_current(u, now):
         return None
     # 조회 실패 뒤 유지한 마지막 관측값은 현재 잔여량이 아니다(차단 판단은 usage_limit_until 이 따로 유지한다).
-    if profile.engine in {"antigravity", "copilot", "opencode"} and u.error:
+    if u.error or u.login == "missing":
         return None
     group = quota_group(profile.model) if profile.engine == "antigravity" else None
     keys = quota_keys(profile)

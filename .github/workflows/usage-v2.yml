@@ -1,0 +1,44 @@
+name: Usage V2 regression
+on:
+  pull_request:
+    paths:
+      - 'src/ttakkari/runs/usage*.py'
+      - 'src/ttakkari/runs/subscription*.py'
+      - 'src/ttakkari/runs/profiles.py'
+      - 'src/ttakkari/api/accounts.py'
+      - 'src/ttakkari/push/**'
+      - 'src/ttakkari/generation_service.py'
+      - 'tests/**'
+      - 'unit_tests/**'
+      - 'scripts/check_usage_v2.sh'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/usage-v2.yml'
+  push:
+    branches: [usage-account-v2]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: usage-v2-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Install isolated PostgreSQL and pgvector
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16 postgresql-16-pgvector
+          echo "TTAKKARI_TEST_PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
+      - name: Install locked dependencies
+        run: uv sync --locked --python 3.13
+      - name: Usage V2 regression suite
+        run: bash scripts/check_usage_v2.sh

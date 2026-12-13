@@ -170,8 +170,14 @@ async def test_missing_or_wrong_account_never_queries_default_quota(tmp_path, mo
         assert u.error and not u.windows
 
 
-async def test_rpc_failure_is_sanitized_and_cached(monkeypatch):
+async def test_rpc_failure_is_sanitized_and_cached(monkeypatch, tmp_path):
+    from ttakkari import copilot_accounts
     from ttakkari.runs import copilot_usage
+    # This test exercises RPC failure and caching, not the Mac-specific
+    # execution environment. Never create the production host's TMPDIR in CI.
+    monkeypatch.setattr(copilot_accounts, "execution_env",
+                        lambda home, env, **kwargs: {**env, "TMPDIR": str(tmp_path)})
+    monkeypatch.setattr(copilot_usage, "reap_orphan_copilots", lambda: None)
     calls = []
 
     async def failure(**kwargs):

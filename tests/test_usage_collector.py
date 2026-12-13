@@ -248,7 +248,18 @@ async def test_sink_saves_stream_and_api_values(client, auth, make_dir, monkeypa
         return _u(_w("five_hour", 12), _w("seven_day", 3))
 
     monkeypatch.setattr(usage_mod, "_fetch_claude", api)
+    # The secondary Claude account has an explicit config directory. A read
+    # from the default root must no longer be accepted by the history fence.
+    from ttakkari.models import EngineAccount
+
+    async with sessionmaker()() as db:
+        account = await db.get(EngineAccount, ids["claude-2"])
+        root = account.config_dir
+    assert root is not None
     await usage_mod.usage_for(ids["claude-2"], "claude", None, refresh=True)
+    assert not await _samples(ids["claude-2"])
+    usage_mod.forget(ids["claude-2"])
+    await usage_mod.usage_for(ids["claude-2"], "claude", root, refresh=True)
     rows = await _samples(ids["claude-2"])
     assert [r.source for r in rows] == ["api"]
 

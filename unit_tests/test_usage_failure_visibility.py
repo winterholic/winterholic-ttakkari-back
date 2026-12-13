@@ -135,6 +135,7 @@ async def test_rate_limited_response_is_reported_verbatim(monkeypatch):
     u = await usage._fetch_claude("/x")
 
     assert u.error == "사용량 API 429: Rate limited. Please try again later. · 120초 뒤 재시도 가능"
+    assert u.retry_after_seconds == 120 and u.login is None
 
 
 async def test_refresh_attempts_are_spaced_per_account(monkeypatch):
@@ -444,3 +445,78 @@ async def test_fresh_session_log_fallback_stays_clean_and_api_error_beats_empty_
 
     monkeypatch.setattr(usage, "codex_usage", lambda _d: usage.Usage(error="아직 따까리에서 쓴 기록이 없어요"))
     assert (await usage._codex_usage_or_log("/x")).error == "사용량 API 401(token_expired)"
+
+
+def test_fresh_lower_observation_supersedes_old_stream_exhaustion():
+    aid = uuid4()
+    usage.clear_cache()
+    now = time.time()
+    reset = int(now + 3600)
+    usage.remember_stream(aid, [usage.Window("five_hour", "5시간", 100, reset)])
+    assert usage.exhausted_until(aid) == reset
+    usage.publish_live_observation(aid, usage.Usage(
+        windows=[usage.Window("five_hour", "5시간", 10, reset)],
+        source="api", updated_at=time.time(), login="ok"))
+    assert usage.exhausted_until(aid) is None
+
+
+def test_live_failure_preserves_observation_and_newer_value_wins():
+    aid = uuid4()
+    usage.clear_cache()
+    prior = _old_sample(hours=0)
+    usage.publish_live_observation(aid, prior)
+    failed = usage.publish_live_observation(aid, usage.Usage(error="429", retry_after_seconds=120))
+    assert failed.windows == prior.windows and failed.updated_at == prior.updated_at
+    assert failed.retry_after_seconds == 120 and failed.error == "429"
+    late = usage.Usage(windows=[usage.Window("five_hour", "5시간", 99, None)],
+                       source="api", updated_at=prior.updated_at - 1)
+    usage.publish_live_observation(aid, late)
+    assert usage.cached(aid).windows == prior.windows
+
+
+async def test_account_invalidation_fences_running_read_and_old_database_sample(monkeypatch):
+    import asyncio
+
+    aid = uuid4()
+    usage.clear_cache()
+    entered, release = asyncio.Event(), asyncio.Event()
+    old = _old_sample()
+
+    async def read(config_dir):
+        if config_dir == "/old":
+            entered.set()
+            await release.wait()
+            return old
+        return usage.Usage(windows=[usage.Window("five_hour", "5시간", 7, None)],
+                           source="api", updated_at=time.time())
+
+    monkeypatch.setattr(usage, "_fetch_claude", read)
+    pending = asyncio.create_task(usage.usage_for(aid, "claude", "/old", refresh=True))
+    await entered.wait()
+    usage.forget(aid)
+    usage.seed(aid, old, refresh=True)
+    assert usage.cached(aid) is None
+    fresh = await usage.usage_for(aid, "claude", "/new", refresh=True)
+    release.set()
+    stale = await pending
+    assert stale.error and not stale.windows
+    assert usage.cached(aid).windows == fresh.windows
+
+
+async def test_timeout_preserves_last_successful_window(monkeypatch):
+    import asyncio
+
+    aid = uuid4()
+    usage.clear_cache()
+    old = _old_sample()
+    usage.seed(aid, old)
+    monkeypatch.setitem(usage.FETCH_DEADLINE, "claude", 0.01)
+
+    async def hang(_config_dir):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(usage, "_fetch_claude", hang)
+    result = await usage.usage_for(aid, "claude", "/x", refresh=True)
+    assert result.error and result.windows == old.windows
+    assert result.updated_at == old.updated_at
+    assert not usage.fetching(aid)

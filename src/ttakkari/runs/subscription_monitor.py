@@ -144,20 +144,36 @@ async def notify_result(account_id: uuid.UUID, cycle: int, outcome: dict) -> Non
         log.warning("subscription notification failed: %s", type(exc).__name__)
 
 
-_codex_reads: dict[tuple[uuid.UUID, str | None], asyncio.Task[usage.Usage]] = {}
+_codex_reads: dict[tuple[uuid.UUID, str | None, object], asyncio.Task[usage.Usage]] = {}
+_codex_auth_retry_at: dict[tuple[uuid.UUID, str | None, object], float] = {}
 
 
 async def observe_codex(account_id: uuid.UUID, config_dir: str | None) -> usage.Usage:
     """Share read-only RPCs between the collector and the activation timer."""
-    key = (account_id, config_dir)
+    generation = usage.account_generation(account_id)
+    key = (account_id, config_dir, generation)
     task = _codex_reads.get(key)
     if task is None:
         async def run() -> usage.Usage:
+            import time
+
+            started_at = time.time()
             try:
-                observed = await asyncio.wait_for(read_usage(config_dir), 70.0)
+                async with asyncio.timeout(70.0):
+                    observed = await read_usage(config_dir)
+                    if (observed.login == "missing"
+                            and usage.generation_current(account_id, generation)
+                            and started_at - _codex_auth_retry_at.get(key, 0.0) >= usage.LOGIN_REFRESH_GAP):
+                        _codex_auth_retry_at[key] = started_at
+                        # CLI-owned auth refresh, never a model turn.
+                        observed = await read_usage(config_dir, refresh_token=True)
             except TimeoutError:
                 observed = usage.Usage(error="Codex subscription observation timeout")
-            usage.publish_live_observation(account_id, observed)
+            if not usage.generation_current(account_id, generation):
+                return usage.Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
+            usage.publish_live_observation(account_id, observed, generation=generation, started_at=started_at)
+            # The activation policy must inspect the actual RPC result, never a
+            # retained historical value on failure.
             return observed
 
         task = asyncio.create_task(run())

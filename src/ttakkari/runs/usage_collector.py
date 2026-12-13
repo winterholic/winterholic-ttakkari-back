@@ -41,6 +41,7 @@ class _State:
     next_due: float
     failures: int = 0
     last_fetch: float = 0.0
+    retry_not_before: float = 0.0
 
 
 def lowest_remaining(u: usage_mod.Usage | None, now: float) -> float | None:
@@ -124,7 +125,7 @@ class Collector:
             # 실행 스트림이 새 관측을 남기면 공급자가 값을 다시 주고 토큰도 갱신됐을 때이므로 백오프를 기다리지 않고 바로 확인한다.
             due = due or (engine in ("muse", "claude") and st.failures > 0 and now - st.last_fetch >= MIN_REFETCH
                           and cached is not None and (cached.updated_at or 0) > st.last_fetch)
-            if due:
+            if due and now >= st.retry_not_before:
                 lanes.setdefault(engine, []).append((aid, cdir, st))
 
         gate = asyncio.Semaphore(MAX_PROVIDER_LANES)
@@ -165,7 +166,8 @@ class Collector:
                     delay *= 1 - random.uniform(0, max(0.0, min(s.usage_poll_jitter, 0.9)))
                 else:
                     delay = interval_for(s, running=counts.get(aid, 0), remaining=remaining, failures=st.failures)
-                st.next_due = finished + delay
+                st.retry_not_before = finished + u.retry_after_seconds if u.retry_after_seconds is not None else 0.0
+                st.next_due = max(finished + delay, st.retry_not_before)
                 results.append((aid, ok or is_muse_reset_idle or not profiles.limited_until(aid, 100)))
             return results
 

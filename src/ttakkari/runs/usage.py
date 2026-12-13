@@ -29,7 +29,8 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,7 @@ class Usage:
     quota_unlimited: dict[str, str] = field(default_factory=dict)  # key -> label; no invented percentage
     # Codex's explicit included-usage permission. Unknown is never reset confirmation.
     ordinary_usage_allowed: bool | None = None
+    retry_after_seconds: float | None = None  # provider-directed backoff, not an auth failure
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -92,6 +94,16 @@ def muse_quota_current(u: Usage, now: float) -> bool:
 
 _cache: dict[uuid.UUID, tuple[float, Usage]] = {}
 _stream: dict[uuid.UUID, Usage] = {}
+_account_generations: dict[uuid.UUID, object] = {}
+_invalidated_at: dict[uuid.UUID, float] = {}
+
+
+def account_generation(account_id: uuid.UUID) -> object:
+    return _account_generations.setdefault(account_id, object())
+
+
+def generation_current(account_id: uuid.UUID, generation: object) -> bool:
+    return account_generation(account_id) is generation
 # 새 측정값이 생길 때마다 부른다(runs/usage_store.py 가 DB 에 남긴다). 정하지 않으면 메모리에만 둔다.
 _sink: Callable[[uuid.UUID, Usage], None] | None = None
 
@@ -124,6 +136,8 @@ def _validate_muse_window(u: Usage) -> Usage:
 def seed(account_id: uuid.UUID, u: Usage, *, refresh: bool = False) -> None:
     """재시작 직후 DB 의 마지막 측정값으로 캐시를 채운다. 이미 값이 있으면 건드리지 않는다."""
     u = _validate_muse_window(u)
+    if (u.updated_at or 0) < _invalidated_at.get(account_id, 0):
+        return
     prior = _cache.get(account_id)
     # 캐시 항목의 시각(prior[0])은 마지막으로 캐시를 쓴 때다. 실패한 조회도 그 시각을 갖는데 값의 updated_at 은 None 이라,
     # 값의 시각으로 비교하면 active 세대의 coordinator(load_latest(refresh=True))가 실패 결과를 며칠 전 DB 샘플로 되돌린다
@@ -133,20 +147,27 @@ def seed(account_id: uuid.UUID, u: Usage, *, refresh: bool = False) -> None:
         _cache[account_id] = (u.updated_at, u)
 
 
-def publish_live_observation(account_id: uuid.UUID, observed: Usage) -> None:
-    """Publish a completed live read, including failure and same-clock updates.
-
-    Unlike DB seeding, a fresh read may replace the prior value even within the
-    same second. Failed reads retain historical windows but expose their error.
-    """
+def publish_live_observation(account_id: uuid.UUID, observed: Usage, *,
+                             generation: object | None = None, started_at: float | None = None,
+                             emit: bool = True) -> Usage:
+    """Publish observations without replacing newer values or crossing an invalidation."""
+    if generation is not None and not generation_current(account_id, generation):
+        return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
     prior = cached(account_id)
+    if prior and prior.updated_at:
+        if observed.updated_at is not None and observed.updated_at < prior.updated_at:
+            if not observed.error or (started_at is not None and prior.updated_at > started_at):
+                return prior
+        if observed.error and started_at is not None and prior.updated_at > started_at:
+            return prior
     value = observed
-    if observed.error and not observed.windows and prior:
+    if observed.error and not (observed.windows or observed.quota_unlimited) and prior:
         value = replace(prior, error=observed.error, login=observed.login or prior.login,
-                        ordinary_usage_allowed=None)
+                        ordinary_usage_allowed=None, retry_after_seconds=observed.retry_after_seconds)
     _cache[account_id] = (time.time(), value)
-    if observed.windows and not observed.error:
+    if emit and (observed.windows or observed.quota_unlimited) and not observed.error:
         _emit(account_id, observed)
+    return value
 
 
 def label_of(key: str) -> str:
@@ -465,10 +486,24 @@ def _api_error_text(r: httpx.Response) -> str:
     return text + (f" · {retry}초 뒤 재시도 가능" if retry and retry.isdigit() else "")
 
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        if value.isdigit():
+            return float(value)
+        at = parsedate_to_datetime(value)
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        return max(0.0, at.timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 async def _fetch_claude(config_dir: str | None) -> Usage:
     oauth = await _claude_oauth(config_dir)
     if not oauth:
-        return Usage(error="로그인 토큰을 찾지 못했어요")
+        return Usage(error="로그인 토큰을 찾지 못했어요", login="missing")
     note = ""
     left = _expires_in(oauth)
     if left is not None and left < 60:
@@ -494,11 +529,13 @@ async def _fetch_claude(config_dir: str | None) -> Usage:
                 elif why:
                     note = f" · 토큰 갱신을 건너뜀({why})"
         if r.status_code != 200:
-            return Usage(error=_api_error_text(r) + note)
+            return Usage(error=_api_error_text(r) + note,
+                         login="missing" if r.status_code == 401 else None,
+                         retry_after_seconds=_retry_after_seconds(r.headers.get("retry-after")) if r.status_code == 429 else None)
         windows = windows_from_api(r.json())
         if not windows:
             return Usage(error="사용량 API 응답에 5시간·주간 값이 없어요")
-        return Usage(windows=windows, source="api", updated_at=time.time())
+        return Usage(windows=windows, source="api", updated_at=time.time(), login="ok")
     except (httpx.HTTPError, ValueError) as e:
         return Usage(error=f"사용량 API 실패({type(e).__name__})" + note)
 
@@ -754,12 +791,12 @@ _copilot_cache_roots: dict[uuid.UUID, tuple[str, str | None]] = {}
 
 
 # 같은 계정을 동시에 읽는 호출(수집기·화면·재시도)은 조회 하나를 같이 기다린다. 요청이 먼저 끝나도(시간 초과·탭 닫힘) 조회는 이어져 캐시를 채운다.
-_inflight: dict[tuple[uuid.UUID, str, str | None], asyncio.Task[Usage]] = {}
+_inflight: dict[tuple[uuid.UUID, str, str | None, object], asyncio.Task[Usage]] = {}
 
 
 def fetching(account_id: uuid.UUID) -> bool:
     """이 계정의 실제 조회가 지금 진행 중인가."""
-    return any(k[0] == account_id for k in _inflight)
+    return any(k[0] == account_id and generation_current(account_id, k[3]) for k in _inflight)
 
 
 def _ready_value(account_id: uuid.UUID, engine: str, config_dir: str | None, refresh: bool) -> Usage | None:
@@ -809,10 +846,11 @@ async def usage_for(account_id: uuid.UUID, engine: str, config_dir: str | None, 
     ready = _ready_value(account_id, engine, config_dir, refresh)
     if ready is not None:
         return ready
-    key = (account_id, engine, config_dir)
+    generation = account_generation(account_id)
+    key = (account_id, engine, config_dir, generation)
     task = _inflight.get(key)
     if task is None:
-        task = asyncio.ensure_future(_fetch_live_bounded(account_id, engine, config_dir))
+        task = asyncio.ensure_future(_fetch_live_bounded(account_id, engine, config_dir, generation))
         _inflight[key] = task
 
         def _done(t: asyncio.Task[Usage]) -> None:
@@ -830,22 +868,30 @@ async def usage_for(account_id: uuid.UUID, engine: str, config_dir: str | None, 
 FETCH_DEADLINE = {"claude": 100.0, "muse": 110.0, "antigravity": 50.0, "codex": 45.0}
 
 
-async def _fetch_live_bounded(account_id: uuid.UUID, engine: str, config_dir: str | None) -> Usage:
+async def _fetch_live_bounded(account_id: uuid.UUID, engine: str, config_dir: str | None,
+                              generation: object | None = None) -> Usage:
+    generation = generation if generation is not None else account_generation(account_id)
+    started_at = time.time()
     limit = FETCH_DEADLINE.get(engine, 60.0)
     try:
-        return await asyncio.wait_for(_fetch_live(account_id, engine, config_dir), limit)
+        return await asyncio.wait_for(_fetch_live(account_id, engine, config_dir, generation=generation), limit)
     except TimeoutError:
-        # 실패도 캐시에 남겨 화면이 낡은 값을 현재 값처럼 보이지 않게 한다(_fetch_live 의 실패 경로와 같은 모양).
         failed = Usage(error=f"사용량 조회가 {limit:.0f}초 안에 끝나지 않았어요({engine})")
-        _cache[account_id] = (time.time(), failed)
-        return failed
+        return publish_live_observation(account_id, failed, generation=generation, started_at=started_at)
 
 
-async def _fetch_live(account_id: uuid.UUID, engine: str, config_dir: str | None) -> Usage:
+async def _fetch_live(account_id: uuid.UUID, engine: str, config_dir: str | None, *,
+                      generation: object | None = None) -> Usage:
+    generation = generation if generation is not None else account_generation(account_id)
+    started_at = time.time()
+    if not generation_current(account_id, generation):
+        return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
     observed_now = True
     if engine in {"opencode", "copilot"}:
         from ttakkari.runs.copilot_usage import fetch_usage
         u = await fetch_usage(account_id, engine, config_dir)
+        if not generation_current(account_id, generation):
+            return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
         prior = cached(account_id) if _copilot_cache_roots.get(account_id) == (engine, config_dir) else None
         _copilot_cache_roots[account_id] = (engine, config_dir)
         if u.error and not (u.windows or u.quota_unlimited) and prior and prior.source == "copilot_sdk":
@@ -860,6 +906,8 @@ async def _fetch_live(account_id: uuid.UUID, engine: str, config_dir: str | None
                 u = pinged
             else:
                 u = replace(u, error=f"{u.error} · {pinged}" if u.error else pinged)
+        if not generation_current(account_id, generation):
+            return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
         prior = cached(account_id)
         if u.login == 'missing':
             _stream.pop(account_id, None)
@@ -887,6 +935,8 @@ async def _fetch_live(account_id: uuid.UUID, engine: str, config_dir: str | None
         # 재시작 직후 DB 에서 채운 값은 계정 id 로 저장돼 있어 root 기록이 없어도 쓴다. 폴더가 바뀐 계정의 값은 쓰지 않는다.
         prior = cached(account_id) if _agy_cache_roots.get(account_id, config_dir) == config_dir else None
         u = await _fetch_antigravity(config_dir) if config_dir else await _fetch_antigravity()
+        if not generation_current(account_id, generation):
+            return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
         _agy_cache_roots[account_id] = config_dir
         if not u.windows and prior and prior.source == "antigravity_cli" and prior.windows:
             # 조회 실패가 마지막 관측값을 지우면 안 된다: 화면이 창을 잃고, 한도가 찬 그룹의 차단도 풀린다.
@@ -895,12 +945,19 @@ async def _fetch_live(account_id: uuid.UUID, engine: str, config_dir: str | None
             observed_now = False
     elif engine == "claude":
         u = await _fetch_claude(config_dir)
+        if not generation_current(account_id, generation):
+            return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
         if not u.windows and account_id in _stream:
             # API 를 못 쓰면 실행 스트림에서 받은 마지막 값으로 대신한다(오류 문구는 남긴다).
             s = _stream[account_id]
-            u = Usage(windows=s.windows, source="stream", updated_at=s.updated_at, error=u.error)
+            u = replace(u, windows=s.windows, source="stream", updated_at=s.updated_at)
     else:
         u = await _codex_usage_or_log(config_dir)
+    if not generation_current(account_id, generation):
+        return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
+    if engine in ("claude", "codex"):
+        return publish_live_observation(account_id, u, generation=generation, started_at=started_at,
+                                        emit=observed_now and u.source == "api")
     _cache[account_id] = (time.time(), u)
     if observed_now and u.source in ("api", "antigravity_cli", "muse_cli", "copilot_sdk"):  # 스트림 값으로 대신한 경우는 remember_stream 이 이미 남겼다.
         _emit(account_id, u)
@@ -1118,8 +1175,7 @@ def cached(account_id: uuid.UUID) -> Usage | None:
         have = {w.key for w in hit[1].windows}
         extra = [w for w in stream.windows if w.key not in have and not (w.resets_at and w.resets_at <= time.time())]
         if extra:
-            return Usage(windows=_ordered(hit[1].windows + extra), source=hit[1].source, plan=hit[1].plan or stream.plan,
-                         updated_at=hit[1].updated_at)
+            return replace(hit[1], windows=_ordered(hit[1].windows + extra), plan=hit[1].plan or stream.plan)
         return hit[1]
     fresh = [u for u in (hit[1] if hit else None, stream) if u is not None and u.windows]
     if fresh:
@@ -1129,21 +1185,26 @@ def cached(account_id: uuid.UUID) -> Usage | None:
             have = {w.key for w in best.windows}
             extra = [w for w in hit[1].windows if w.key not in have and not (w.resets_at and w.resets_at <= time.time())]
             if extra:
-                return Usage(windows=_ordered(best.windows + extra), source="stream", plan=best.plan or hit[1].plan,
-                             updated_at=best.updated_at)
+                return replace(best, windows=_ordered(best.windows + extra), plan=best.plan or hit[1].plan)
         return best
     return hit[1] if hit else None
 
 
 def forget(account_id: uuid.UUID) -> None:
+    _account_generations[account_id] = object()
+    _invalidated_at[account_id] = time.time()
     _cache.pop(account_id, None)
     _stream.pop(account_id, None)
+    _agy_cache_roots.pop(account_id, None)
     _copilot_cache_roots.pop(account_id, None)
 
 
 def clear_cache() -> None:
+    _account_generations.clear()
+    _invalidated_at.clear()
     _cache.clear()
     _stream.clear()
+    _agy_cache_roots.clear()
     _copilot_cache_roots.clear()
 
 
@@ -1152,10 +1213,9 @@ def exhausted_until(account_id: uuid.UUID) -> float | None:
 
     모델별 주간 한도는 다른 모델을 쓸 수 있어 무시한다. 초기화 시각이 지났거나 모르면 None."""
     now = time.time()
-    cached = _cache.get(account_id)
+    observation = cached(account_id)
     until = 0.0
-    for u in (cached[1] if cached else None, _stream.get(account_id)):
-        for w in u.windows if u else []:
-            if w.key in ("five_hour", "seven_day") and w.percent >= 100 and w.resets_at and w.resets_at > now:
-                until = max(until, float(w.resets_at))
+    for w in observation.windows if observation else []:
+        if w.key in ("five_hour", "seven_day") and w.percent >= 100 and w.resets_at and w.resets_at > now:
+            until = max(until, float(w.resets_at))
     return until or None

@@ -165,7 +165,8 @@ def _login_lost(a: EngineAccount) -> bool:
     if profiles.auth_failed(a.id):
         return True
     cached = usage_mod.cached(a.id)
-    return bool(cached and cached.error and any(m in cached.error for m in _LOGIN_LOST_MARKERS))
+    return bool(cached and (cached.login == "missing" or
+                            (cached.error and any(m in cached.error for m in _LOGIN_LOST_MARKERS))))
 
 
 def _out(a: EngineAccount) -> AccountOut:
@@ -459,7 +460,7 @@ def _usage_out(i: int, a: EngineAccount, work_rank: dict[uuid.UUID, int], u: usa
     is_agy = a.engine == "antigravity"
     aged = u.updated_at is None or now - u.updated_at > get_settings().usage_stale_seconds
     agy_expired = [w for w in u.windows if w.resets_at and w.resets_at <= now] if is_agy else []
-    stale = aged or has_expired_exhausted or not muse_current or bool(agy_expired) or ((is_agy or u.source == "copilot_sdk") and bool(u.error))
+    stale = aged or has_expired_exhausted or not muse_current or bool(agy_expired) or bool(u.error)
     valid_windows = [
         w for w in u.windows
         if not ((is_muse or u.source != "api") and w.resets_at and w.resets_at <= now
@@ -683,7 +684,7 @@ async def subscription_action(account_id: uuid.UUID, action: Literal["refresh", 
 async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: Db, request: Request) -> AccountOut:
     a = await _get(db, account_id)
     data = body.model_dump(exclude_unset=True)
-    muse_profile_changed = a.engine == "muse" and "config_dir" in data and data["config_dir"] != a.config_dir
+    profile_changed = "config_dir" in data and data["config_dir"] != a.config_dir
     if a.engine == "antigravity" and "config_dir" in data and data['config_dir'] != a.config_dir:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             "Antigravity managed profile paths cannot be reassigned or cleared.")
@@ -720,7 +721,7 @@ async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: 
         profiles.clear_cooldown(a.id)
     record(db, action="account.update", target_type="account", target_id=a.id, detail=data, ip=client_ip(request))
     await _commit(db)
-    if muse_profile_changed:
+    if profile_changed:
         usage_mod.forget(a.id)
     if revived:
         await manager.release_waiting()
@@ -735,6 +736,7 @@ async def delete_account(account_id: uuid.UUID, _: User, db: Db, request: Reques
     record(db, action="account.delete", target_type="account", target_id=account_id, detail={"name": a.name},
            ip=client_ip(request))
     await db.commit()
+    usage_mod.forget(account_id)
 
 
 @router.post("/reorder", response_model=list[AccountOut])
@@ -804,13 +806,13 @@ async def check_login(account_id: uuid.UUID, _: User, db: Db) -> AccountOut:
     a = await _get(db, account_id)
     if a.engine not in ("claude", "codex", "antigravity") or (a.engine == "antigravity" and a.config_dir):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "이 계정은 로그인 확인을 지원하지 않아요.")
-    profiles.clear_auth_failed(a.id)
     try:
         u = await asyncio.wait_for(usage_mod.usage_for(a.id, a.engine, a.config_dir, refresh=True),
                                    REFRESH_TIMEOUT.get(a.engine, 35.0))
     except TimeoutError:
         raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, "로그인 확인이 늦어지고 있어요. 잠시 뒤 다시 눌러 주세요.")
-    if u.windows and not u.error:
+    if u.windows and not u.error and u.source in ("api", "antigravity_cli"):
+        profiles.clear_auth_failed(a.id)
         await manager.release_waiting()  # 인증 때문에 멈췄던 Run 이 있으면 바로 다시 시도한다
     return _out(a)
 

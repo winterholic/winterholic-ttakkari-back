@@ -138,7 +138,7 @@ Commit 3776ae5: both push and PR CI installed Python/locked dependencies and Pos
 ### 환경과 한계
 - 격리 PostgreSQL 17(`tests/pg_sandbox`, 임시 포트)과 V2 백엔드 실제 프로세스(포트 18941, 운영 8787/8791/8792 아님)를 띄웠다. 공급자는 `scripts/usage_v2_mac/fake_provider.py`(로컬 HTTP, 성공/429(Retry-After 유무)/401/500)이고, 런처가 `USAGE_URL` 만 가짜 서버로 돌린다. 나머지는 제품 코드 그대로다. 재현 방법은 `scripts/usage_v2_mac/README.md`.
 - 설정은 기본값(poll 300, busy 90, 잔여 20% 미만이면 busy, jitter 0.15, backoff 상한 1800). 운영값은 확인하지 못했다(보호된 설정을 읽지 않음). U03의 "기존 운영값 확인"은 미실행.
-- Python 3.13.15, `runtime_generation=false` 단일 프로세스(`Collector().run()`, tick 15초). 세대 런타임(executor, `generation.wake`) 경로는 미실행.
+- Python 3.13.15. 초기 측정은 `runtime_generation=false` 단일 프로세스(`Collector().run()`, tick 15초)에서 수행했다. 후속 실시간 관측은 `runtime_generation=true`와 로컬 executor로 active 세대의 주기 작업을 사용했다.
 - 엔진은 Claude(가짜 HTTP)만 실측했다. Codex RPC, Antigravity, Muse, Copilot 어댑터는 미실행.
 - 사고 기록: 격리 DB에 자동 시드된 기본 계정(`claude`, config_dir 없음)이 첫 기동 때 실제 키체인의 기본 Claude 토큰을 읽어 로컬 가짜 서버(127.0.0.1)로 보냈다. 외부 네트워크로 나가지 않았고 저장하지 않았다. 즉시 백엔드를 멈추고 기본 계정을 격리 DB에서 지웠으며, 가짜 서버는 `tok-` 접두사가 아닌 토큰을 거부·미기록하도록 고쳤고 `start.sh` 는 기본 계정이 남아 있으면 기동을 거부한다. 제품 동작 문제가 아니라 하네스 문제다. 이 토큰은 한 번 세션 출력에 노출되었으니 필요하면 회전한다.
 
@@ -175,6 +175,23 @@ Commit 3776ae5: both push and PR CI installed Python/locked dependencies and Pos
 - 결함: 백오프가 1/5/15/30분이 아니었음, 지터가 상한 초과, Retry-After 우선순위 아님. `usage_collector.py` 에서 `failure_delay`/`jittered` 도입, 로그인 실패는 15분부터, Retry-After는 백오프 대체, 지터는 줄이는 쪽만. 회귀 테스트 4개 추가 및 기존 3개를 새 기준으로 정정. 수정 전 코드에서 7개 실패, 수정 후 통과 확인.
 - 의도적 결정: 로그인 실패를 15분부터 시작하는 것은 U03의 "auth_required 별도"를 해석한 값이다(사용자가 재로그인하면 수동 갱신이나 로그인 확인이 즉시 복구). 다른 값을 원하면 `AUTH_MIN_BACKOFF_SECONDS` 만 바꾸면 된다.
 
+### 후속 실시간 관측: active 세대의 재시도와 수동 갱신
+
+2026-12-13 KST, 백엔드 `7c8c0461`. Mac 격리 PostgreSQL과 루프백 가짜 Claude 공급자에서 합성 계정 4개를 사용했다. 기본 계정 시드는 `TTAKKARI_ENGINE_PROFILES=[]`로 껐다. 재시도 계정에는 수동 요청을 보내지 않았으며 시계와 예정 시각도 조작하지 않았다. snapshot의 `last_attempt_at`, `consecutive_failures`, `next_due_at`을 공급자 GET `/_log`에 남은 실제 호출과 대조했다.
+
+| 재시도 단계 | acct-a 호출 시각 (KST) | 직전 호출 후 | 직전 실패 시 계산한 대기 |
+|---|---|---:|---:|
+| 최초 500 | 19:44:59.578 | — | — |
+| 1분 | 19:46:04.762 | 65.2초 | 58.6초 |
+| 5분 | 19:50:52.384 | 287.6초 | 274.5초 |
+| 15분 | 20:05:39.568 | 887.2초 | 874.4초 |
+| 30분 | 20:33:26.043 | 1,666.5초 | 1,652.6초 |
+
+백오프는 지터로 예정 시각을 앞당기고, 수집기는 15초 단위로 실행할 계정을 확인한다. 위 재시도의 실제 호출은 각각 예정 시각보다 약 6.6초, 13.2초, 12.7초, 13.9초 늦었다.
+
+- 복구용 acct-b는 두 번째 500 직후 공급자를 200으로 바꿨다. 다음 재시도(19:51:08.797)에 실패 횟수가 0이 됐고, 270.2초 뒤 자동 조회가 다시 성공했다. acct-c도 세 번째 실패 뒤 825.7초에 복구했고, 270.3초 뒤 정상 조회했다. acct-a는 다섯 번째 실패 뒤 1,681.5초에 성공해 실패 횟수가 0이 됐고, 285.3초 뒤 자동 조회가 성공했다.
+- 수동 갱신은 정상 계정 acct-m에서 8회 측정했다. `POST /api/accounts/usage/requests`는 매회 202(3~7ms), PostgreSQL `NOTIFY` 수신은 요청 후 7~15ms, 가짜 공급자 호출은 4.3~11.0초, 새 값의 snapshot 반영은 4.3~11.2초(평균 8.1초)였다. 알림은 런타임 신호를 깨우고, 사용량 큐는 `generation_service.maintenance_jobs`에 등록된 15초 주기 작업에서 처리한다. 측정에서 수집 실행이 알림 시점으로 당겨지지 않았다.
+
 ### 5. reset·비정기 감소
 - 낡은 창 유지(공급자가 reset 이후에도 과거 resets_at을 돌려줌): reset +13.2초에 재조회 1번, 이후 150초 동안 추가 호출 없음. 창 상태 `unavailable`, 값 40% 유지, 0% 합성 없음.
 - 새 창으로 갱신: reset +1.3초에 재조회 1번, 새 창 0%(`resets_at` +5시간)가 반영.
@@ -186,9 +203,7 @@ Commit 3776ae5: both push and PR CI installed Python/locked dependencies and Pos
 - RED 확인: 수정 코드를 되돌린 상태에서 새·정정 테스트 7개 실패, 수정 적용 후 통과.
 
 ### 장시간 관측 필요 / 미실행
-- 5분, 15분, 30분 백오프를 실시간으로 끝까지 기다린 관측: 필드 값과 시계 주입 테스트로만 확인. 1분 단계만 실관측.
 - 72시간 soak, 2h 지연/24h 위험 freshness 전이와 알림 전달(U08), 실제 운영 설정값 대조.
-- 세대 런타임(executor)에서 `generation.wake` 로 수동 요청이 15초보다 빨리 처리되는지.
 - Codex RPC, Antigravity, Muse, Copilot 어댑터의 실제 주기와 백오프.
 - 한도 도달 계정을 10분 간격으로 늦추는 별도 정책(현재 busy 90초 주기).
 

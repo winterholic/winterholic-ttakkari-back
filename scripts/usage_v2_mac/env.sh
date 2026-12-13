@@ -1,5 +1,5 @@
 # source 해서 쓴다. 운영 홈·DB·키체인 값과 완전히 분리된 격리 환경 변수.
-export UV2=/tmp/uv2-mac
+export UV2=${UV2:-/tmp/uv2-mac}  # 다른 폴더로 격리하려면 source 전에 UV2 를 지정
 export TTAKKARI_NO_ENV_FILE=1
 export TTAKKARI_ENV=dev
 export TTAKKARI_HOME=$UV2/home
@@ -17,3 +17,4 @@ export TTAKKARI_ANTIGRAVITY_MODEL_PROBE=false TTAKKARI_CONTEXT_EMBEDDER=hash TTA
 export TTAKKARI_DESK_WARM_POOL=false TTAKKARI_DESK_QWEN_ENABLED=false TTAKKARI_PDF_OCR=off
 export TTAKKARI_LOCAL_STT_MODEL_PATH=$UV2/missing-model
 unset CLAUDE_CONFIG_DIR CODEX_HOME ANTHROPIC_API_KEY OPENAI_API_KEY TTAKKARI_TEST_DB
+export TTAKKARI_ENGINE_PROFILES='[]'  # 기본 계정 시드를 막는다(시드된 기본 계정은 실제 키체인 토큰을 읽는다)

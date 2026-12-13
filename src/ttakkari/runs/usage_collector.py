@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from ttakkari.config import Settings, get_settings
 from ttakkari.db import sessionmaker
-from ttakkari.runs import profiles, usage_store
+from ttakkari.runs import profiles, usage_queue, usage_store
 from ttakkari.runs import usage as usage_mod
 
 log = logging.getLogger(__name__)
@@ -95,15 +95,23 @@ class Collector:
         real_clock = now is None
         now = now if now is not None else time.time()
         async with sessionmaker()() as db:
-            rows = [(a.id, a.engine, a.config_dir) for a in await profiles.accounts(db) if profiles.is_on(a) or profiles.is_on(a, "work")]
+            requests = await usage_queue.pending(db)
+            accounts = await profiles.accounts(db)
+            enabled = {a.id for a in accounts if profiles.is_on(a) or profiles.is_on(a, "work")}
+            existing = {a.id for a in accounts}
+            for orphan in requests.keys() - existing:
+                await usage_queue.discard(db, orphan)
+            if requests.keys() - existing:
+                await db.commit()
+            rows = [(a.id, a.engine, a.config_dir) for a in accounts if a.id in enabled or a.id in requests]
         live = {r[0] for r in rows}
-        self._subscription_accounts.intersection_update(live)
+        self._subscription_accounts.intersection_update(enabled)
         for gone in set(self._state) - live:
             del self._state[gone]
         counts = await profiles.running_counts_async()
         lanes: dict[str, list[tuple[uuid.UUID, str | None, _State]]] = {}
         for i, (aid, engine, cdir) in enumerate(rows):
-            if engine in ("codex", "antigravity"):
+            if aid in enabled and engine in ("codex", "antigravity"):
                 # Preserve the durable weekly activation reservation; observation
                 # below is independent and never dispatches a model turn.
                 from ttakkari.runs.subscription_monitor import ensure
@@ -125,7 +133,7 @@ class Collector:
             # 실행 스트림이 새 관측을 남기면 공급자가 값을 다시 주고 토큰도 갱신됐을 때이므로 백오프를 기다리지 않고 바로 확인한다.
             due = due or (engine in ("muse", "claude") and st.failures > 0 and now - st.last_fetch >= MIN_REFETCH
                           and cached is not None and (cached.updated_at or 0) > st.last_fetch)
-            if due and now >= st.retry_not_before:
+            if (due or aid in requests) and now >= st.retry_not_before:
                 lanes.setdefault(engine, []).append((aid, cdir, st))
 
         gate = asyncio.Semaphore(MAX_PROVIDER_LANES)
@@ -133,7 +141,7 @@ class Collector:
         async def collect_lane(engine: str, items: list[tuple[uuid.UUID, str | None, _State]]) -> list[tuple[uuid.UUID, bool]]:
             results: list[tuple[uuid.UUID, bool]] = []
             # Prioritize the most overdue account within a provider.
-            for aid, cdir, st in sorted(items, key=lambda item: item[2].next_due):
+            for aid, cdir, st in sorted(items, key=lambda item: (item[0] not in requests, item[2].next_due)):
                 if results:
                     await asyncio.sleep(random.uniform(*GAP_SECONDS))
                 async with gate:
@@ -168,6 +176,11 @@ class Collector:
                     delay = interval_for(s, running=counts.get(aid, 0), remaining=remaining, failures=st.failures)
                 st.retry_not_before = finished + u.retry_after_seconds if u.retry_after_seconds is not None else 0.0
                 st.next_due = max(finished + delay, st.retry_not_before)
+                if aid in requests and u.retry_after_seconds is None:
+                    try:
+                        await usage_queue.finish(aid, requests[aid])
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("usage refresh acknowledgement failed: %s", type(exc).__name__)
                 results.append((aid, ok or is_muse_reset_idle or not profiles.limited_until(aid, 100)))
             return results
 

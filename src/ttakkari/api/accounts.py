@@ -544,6 +544,54 @@ async def usage_cached(_: User, db: Db) -> list[AccountUsageOut]:
             for i, a in ordered]
 
 
+class UsageSnapshotOut(BaseModel):
+    accounts: list[AccountUsageOut]
+    queue_enabled: bool
+
+
+@router.get("/usage/snapshot", response_model=UsageSnapshotOut)
+async def usage_snapshot(_: User, db: Db) -> UsageSnapshotOut:
+    """One snapshot for the whole screen. No provider reads or scheduling."""
+    from ttakkari.runs import usage_queue
+
+    ordered, work_rank = await _ordered_usage_accounts(db)
+    requests = await usage_queue.pending(db)
+    await db.commit()
+    return UsageSnapshotOut(
+        accounts=[_usage_out(i, a, work_rank, usage_mod.cached(a.id) or usage_mod.Usage(),
+                             refreshing=a.id in requests or usage_mod.fetching(a.id))
+                  for i, a in ordered],
+        queue_enabled=get_settings().usage_poll_seconds > 0,
+    )
+
+
+class UsageRefreshIn(BaseModel):
+    # None means all enabled accounts. An explicit list also permits a manual
+    # observation of a disabled account, without enabling it or its subscription.
+    ids: list[uuid.UUID] | None = Field(default=None, max_length=MAX_ACCOUNTS)
+
+
+@router.post("/usage/requests", status_code=202)
+async def request_usage_refresh(body: UsageRefreshIn, _: User, db: Db) -> dict:
+    """Reserve observations without waiting for a provider or running activation."""
+    from ttakkari import generation
+    from ttakkari.runs import usage_queue
+
+    if get_settings().usage_poll_seconds <= 0:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "사용량 수집기가 꺼져 있어요.")
+    rows = await profiles.accounts(db)
+    existing = {a.id for a in rows}
+    ids = list(dict.fromkeys(body.ids)) if body.ids is not None else [
+        a.id for a in rows if profiles.is_on(a) or profiles.is_on(a, "work")]
+    if set(ids) - existing:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "계정을 찾을 수 없어요.")
+    await usage_queue.enqueue(db, ids)
+    if ids:
+        await generation.wake(db)
+    await db.commit()
+    return {"accepted": ids}
+
+
 class AccountStatusOut(BaseModel):
     login: str
     login_label: str | None
@@ -731,6 +779,9 @@ async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: 
 @router.delete("/{account_id}", status_code=204)
 async def delete_account(account_id: uuid.UUID, _: User, db: Db, request: Request) -> None:
     a = await _get(db, account_id)
+    from ttakkari.runs import usage_queue
+
+    await usage_queue.discard(db, account_id)
     await db.delete(a)
     profiles.clear_cooldown(account_id)
     record(db, action="account.delete", target_type="account", target_id=account_id, detail={"name": a.name},

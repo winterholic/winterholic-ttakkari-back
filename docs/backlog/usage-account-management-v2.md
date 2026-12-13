@@ -37,3 +37,8 @@ CI/실기기 결과 없이 완료 표시하지 않는다. U01은 코드/테스�
 - [x] Failed Claude/Codex reads and timeouts preserve last observed windows/time, show error and disable current headroom. Late older observation cannot replace a newer value. Exhaustion uses selected current observation instead of unioning obsolete stream limits.
 - [x] Claude 401/missing token marked separately; 429 Retry-After is carried as typed duration and collector respects it even when reset is due. Codex read-only auth recovery is coalesced and cooldown-limited. Explicit login-check clears auth failure only on successful provider observation.
 - [ ] Persistent cross-process identity fence, in-flight DB history write fence, provider-specific Retry-After beyond Claude, per-window provenance and same-profile external identity change remain. Legacy caller fanout still separate. Test execution and Mac validation pending.
+
+## 2026-12-13 — U06 first slice
+- [x] Durable PostgreSQL AppSetting per-account refresh request with coalescing token and conditional acknowledgement. Existing active-generation usage maintenance consumes it; 429 retains the request and honors in-process Retry-After. Account deletion removes pending work. No new broker/migration.
+- [x] GET /api/accounts/usage/snapshot returns cached rows and pending flags; POST /api/accounts/usage/requests returns 202 with accepted ids, no provider I/O. Explicit disabled account refresh does not enable it; bulk defaults to enabled accounts. Old API contracts retained.
+- [ ] Snapshot versions, persistent retry deadlines, cross-process failure observation, legacy API/global rate gate, explicit quota-cooldown reconciliation and real Mac/CI tests remain. Existing local identity checks are still performed by serialization, not provider network requests.

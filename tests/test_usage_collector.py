@@ -434,3 +434,26 @@ async def test_copilot_quota_persists_and_restores_without_inventing_unlimited_p
     assert restored.windows == sample.windows
     assert restored.quota_unlimited == sample.quota_unlimited
     assert restored.error is None
+
+
+def test_burn_rate_does_not_cross_unannounced_usage_decrease():
+    now = 100000.0
+    reset = 200000
+    current = usage_mod.Window("five_hour", "5시간", 70, reset)
+    points = [usage_store.Point(now - 1800, 50, reset),
+              usage_store.Point(now - 1200, 80, reset),
+              usage_store.Point(now - 600, 5, reset),
+              usage_store.Point(now, 70, reset)]
+    assert usage_store.burn_rate(points, "five_hour", current, now) == 390.0
+    assert usage_store.burn_rate(points[:-1], "five_hour", current, now) is None
+
+
+def test_burn_rate_uses_latest_decrease_when_reset_time_is_missing():
+    now = 100000.0
+    current = usage_mod.Window("five_hour", "5시간", 9, None)
+    points = [usage_store.Point(now - 1800, 40, None),
+              usage_store.Point(now - 1200, 2, None),
+              usage_store.Point(now - 600, 30, None),
+              usage_store.Point(now - 300, 4, None),
+              usage_store.Point(now, 9, None)]
+    assert usage_store.burn_rate(points, "five_hour", current, now) == 60.0

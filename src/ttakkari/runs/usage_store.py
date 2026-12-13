@@ -181,6 +181,13 @@ def burn_rate(points: list[Point], key: str, current: usage_mod.Window, now: flo
     lookback = LOOKBACK.get(key, LOOKBACK["default"])
     same = [p for p in points if p.at >= now - lookback
             and (current.resets_at is None or p.resets_at is None or abs(p.resets_at - current.resets_at) < 120)]
+    # A provider can reset or correct usage without changing resets_at.
+    # Never estimate consumption across a decrease, even when the final value
+    # has already exceeded the pre-reset observation.
+    for i in range(len(same) - 1, 0, -1):
+        if same[i].percent < same[i - 1].percent:
+            same = same[i:]
+            break
     if len(same) < 2:
         return None
     first, last = same[0], same[-1]

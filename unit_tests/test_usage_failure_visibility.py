@@ -531,3 +531,19 @@ async def test_timeout_preserves_last_successful_window(monkeypatch):
     assert result.error and result.windows == old.windows
     assert result.updated_at == old.updated_at
     assert not usage.fetching(aid)
+
+
+def test_late_epoch_sync_keeps_proven_new_profile_read_but_rejects_old_read():
+    aid = uuid4()
+    usage.clear_cache()
+    at = time.time()
+    new = usage.Usage(windows=[usage.Window("five_hour", "5시간", 12, None)], source="api",
+                      updated_at=at + 2, read_started_at=at + 1, read_profile=("claude", "/new"))
+    usage.publish_live_observation(aid, new)
+    usage.apply_invalidation(aid, at)
+    assert usage.cached(aid) == new
+    old = usage.Usage(windows=[usage.Window("five_hour", "5시간", 99, None)], source="api",
+                      updated_at=at + 3, read_started_at=at - 1, read_profile=("claude", "/old"))
+    assert usage.publish_live_observation(aid, old).error
+    assert usage.cached(aid) == new
+    usage.clear_cache()

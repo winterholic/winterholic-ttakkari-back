@@ -65,13 +65,6 @@ async def record(account_id: uuid.UUID, u: usage_mod.Usage, *, generation_token:
     from ttakkari import generation
     now = time.time()
     sig = _sig(u)
-    prev = _last.get(account_id)
-    if prev:
-        age, same = now - prev[0], prev[1] == sig
-        previous_windows = {window[0]: window[1] for window in prev[1][0]}
-        decreased = any(w.key in previous_windows and w.percent < previous_windows[w.key] for w in u.windows)
-        if not decreased and ((same and age < SAME_VALUE_GAP) or (age < MIN_GAP and not generation.current)):
-            return False
     async with sessionmaker()() as db:
         # Serialize durable observations with profile edits, and reject reads
         # that started on an old profile even if they completed after its edit.
@@ -83,6 +76,15 @@ async def record(account_id: uuid.UUID, u: usage_mod.Usage, *, generation_token:
             return False
         if u.read_profile is not None and u.read_profile != (account.engine, account.config_dir):
             return False
+        # Deduplicate only after the identity fence. The previous account's
+        # matching percentage must not suppress the first new-profile sample.
+        prev = _last.get(account_id)
+        if prev and prev[0] >= boundary:
+            age, same = now - prev[0], prev[1] == sig
+            previous_windows = {window[0]: window[1] for window in prev[1][0]}
+            decreased = any(w.key in previous_windows and w.percent < previous_windows[w.key] for w in u.windows)
+            if not decreased and ((same and age < SAME_VALUE_GAP) or (age < MIN_GAP and not generation.current)):
+                return False
         _last[account_id] = (now, sig)
         db.add(AccountUsageSample(
             account_id=account_id, measured_at=datetime.fromtimestamp(u.updated_at or now, UTC), source=u.source or "api",

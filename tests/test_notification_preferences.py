@@ -127,3 +127,24 @@ async def test_weather_optout_is_not_a_delivery_error_or_retry(client, auth, mon
     monkeypatch.setattr(weather, '_publish', publish)
     await weather.advance(rid)
     assert not calls
+
+
+async def test_usage_health_notification_is_opt_in_and_deduplicates_delivery(client, auth, monkeypatch):
+    calls = []
+
+    async def deliver(payload, **kwargs):
+        calls.append(payload)
+        return {"sent": 1, "removed": 0, "failed": 0}
+
+    monkeypatch.setattr(service, "_deliver", deliver)
+    kind = service.PushKind.usage_health
+    key = "usage-health:fixture-day"
+    result = await service.notify(kind, "usage alert", dedupe_key=key)
+    assert result.get("suppressed") == 1 and not calls
+    assert (await client.patch(PATH, json={"kind": kind.value, "enabled": True}, headers=auth)).status_code == 200
+    assert (await service.notify(kind, "usage alert", dedupe_key=key))["sent"] == 1
+    assert (await service.notify(kind, "usage alert", dedupe_key=key)).get("deduplicated") == 1
+    assert len(calls) == 1
+    async with sessionmaker()() as db:
+        rows = list(await db.scalars(select(Notification).where(Notification.dedupe_key == key)))
+        assert len(rows) == 1

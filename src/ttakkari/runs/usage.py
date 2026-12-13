@@ -165,6 +165,11 @@ def publish_live_observation(account_id: uuid.UUID, observed: Usage, *,
     """Publish observations without replacing newer values or crossing an invalidation."""
     if generation is not None and not generation_current(account_id, generation):
         return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
+    boundary = _invalidated_at.get(account_id, 0.0)
+    if ((started_at is not None and started_at < boundary)
+            or (observed.read_started_at is not None and observed.read_started_at < boundary)
+            or (observed.updated_at is not None and observed.updated_at < boundary)):
+        return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
     prior = cached(account_id)
     if prior and prior.updated_at:
         if observed.updated_at is not None and observed.updated_at < prior.updated_at:
@@ -1232,8 +1237,25 @@ def forget(account_id: uuid.UUID, *, invalidate: bool = False) -> None:
 def apply_invalidation(account_id: uuid.UUID, at: float) -> None:
     if at <= _invalidated_at.get(account_id, 0.0):
         return
+    # New-profile reads can complete before another process notices the edit.
+    # Keep only proven post-boundary observations; invalidate all in-flight work.
+    def valid(u: Usage) -> bool:
+        return (u.updated_at is not None and u.updated_at >= at
+                and u.read_started_at is not None and u.read_started_at >= at
+                and not u.error)
+    hit, stream = _cache.get(account_id), _stream.get(account_id)
+    agy_root = _agy_cache_roots.get(account_id)
+    copilot_root = _copilot_cache_roots.get(account_id)
     forget(account_id)
     _invalidated_at[account_id] = at
+    if hit and valid(hit[1]):
+        _cache[account_id] = hit
+        if agy_root is not None:
+            _agy_cache_roots[account_id] = agy_root
+        if copilot_root is not None:
+            _copilot_cache_roots[account_id] = copilot_root
+    if stream and valid(stream):
+        _stream[account_id] = stream
 
 
 def clear_cache() -> None:

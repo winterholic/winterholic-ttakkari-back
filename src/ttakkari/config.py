@@ -242,7 +242,7 @@ class Settings(BaseSettings):
     # 명시 지정 Qwen Run이 슬롯 사용 중일 때 대기열에서 다시 두드리는 간격(초). 슬롯이 비면 종료 시점에 깨운다.
     qwen_queue_retry_seconds: int = Field(default=30, ge=5, le=600)
     # 계정 사용량 수집(runs/usage_collector.py). 0 이면 수집기를 끈다(테스트는 직접 부른다).
-    # 평소 poll, Run 이 그 계정을 쓰는 중이거나 잔여가 low_remaining_percent 미만이면 busy 주기로 당긴다. 실패하면 두 배씩 늦춘다(최대 backoff_max).
+    # 평소 poll, Run 이 그 계정을 쓰는 중이거나 잔여가 low_remaining_percent 미만이면 busy 주기로 당긴다. 실패하면 1/5/15/30분 순으로 늦춘다(최대 backoff_max, 로그인 실패는 15분부터, Retry-After 가 있으면 그 시간).
     usage_poll_seconds: int = 300
     resource_sample_seconds: int = Field(default=30, ge=0)
     usage_poll_busy_seconds: int = 90

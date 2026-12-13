@@ -3,7 +3,8 @@
 계정마다 다음 수집 시각을 따로 둔다.
 - 평소 usage_poll_seconds, Run 이 그 계정을 쓰는 중이거나 잔여가 usage_low_remaining_percent 미만이면 usage_poll_busy_seconds.
 - 알려진 초기화 시각이 지나면 바로 한 번 더 읽는다(한도가 풀렸는지 빨리 알려고).
-- 실패(API 를 못 써서 스트림·세션 로그로 대신한 경우 포함)하면 주기를 두 배씩 늘린다(최대 usage_backoff_max_seconds).
+- 실패(API 를 못 써서 스트림·세션 로그로 대신한 경우 포함)하면 1/5/15/30분 순으로 늦춘다(최대 usage_backoff_max_seconds).
+  로그인이 필요한 실패는 곧 낫지 않으니 15분부터 시작한다. 공급자가 Retry-After 를 주면 백오프 대신 그 시간을 따른다.
 - 공급자별 한 계정씩, 전체 최대 3개 공급자를 병렬 수집한다. 같은 공급자 요청은 간격을 둔다.
 - Codex는 공식 읽기 RPC를 구독 확인과 공유하되 정기 조회 자체는 활성화하지 않는다.
 - 꺼진 계정은 읽지 않는다.
@@ -32,6 +33,9 @@ PRUNE_EVERY = 3600.0
 MAX_PROVIDER_LANES = 3
 CODEX_IDLE_SECONDS = 30 * 60.0
 CODEX_BUSY_SECONDS = 5 * 60.0
+# U03: 연속 실패 n 번째 재시도까지의 대기(초). 마지막 값이 상한이다.
+FAILURE_BACKOFF_SECONDS = (60.0, 300.0, 900.0, 1800.0)
+AUTH_MIN_BACKOFF_SECONDS = 900.0
 
 Fetch = Callable[[uuid.UUID, str, str | None], Awaitable[usage_mod.Usage]]
 
@@ -55,14 +59,25 @@ def lowest_remaining(u: usage_mod.Usage | None, now: float) -> float | None:
     return min(left) if left else None
 
 
-def interval_for(s: Settings, *, running: int, remaining: int | None, failures: int, rng: random.Random | None = None) -> float:
-    """다음 수집까지의 초. 바쁘거나 잔여가 낮으면 busy 주기, 실패가 쌓이면 늘린다."""
+def failure_delay(s: Settings, failures: int, *, auth: bool = False) -> float:
+    """연속 실패 횟수에 대한 재시도 대기(초). 1/5/15/30분, 로그인 실패는 15분부터."""
+    step = FAILURE_BACKOFF_SECONDS[min(max(failures, 1), len(FAILURE_BACKOFF_SECONDS)) - 1]
+    if auth:
+        step = max(step, AUTH_MIN_BACKOFF_SECONDS)
+    return min(step, float(s.usage_backoff_max_seconds))
+
+
+def jittered(s: Settings, seconds: float, rng: random.Random | None = None) -> float:
+    """지터는 줄이는 쪽으로만 흔든다. 늘리면 SLA 상한(30분 등)을 넘는다."""
+    return seconds * (1 - (rng or random).uniform(0, max(0.0, min(s.usage_poll_jitter, 0.9))))
+
+
+def interval_for(s: Settings, *, running: int, remaining: int | None, failures: int, rng: random.Random | None = None,
+                 auth: bool = False) -> float:
+    """다음 수집까지의 초. 바쁘거나 잔여가 낮으면 busy 주기, 실패가 쌓이면 1/5/15/30분 백오프."""
     busy = running > 0 or (remaining is not None and remaining < s.usage_low_remaining_percent)
-    base = float(s.usage_poll_busy_seconds if busy else s.usage_poll_seconds)
-    if failures:
-        base = min(base * 2 ** min(failures, 8), float(s.usage_backoff_max_seconds))
-    j = s.usage_poll_jitter
-    return base * (1 + (rng or random).uniform(-j, j))
+    base = failure_delay(s, failures, auth=auth) if failures else float(s.usage_poll_busy_seconds if busy else s.usage_poll_seconds)
+    return jittered(s, base, rng)
 
 
 def reset_passed(u: usage_mod.Usage | None, now: float, last_fetch: float = 0.0) -> bool:
@@ -191,21 +206,27 @@ class Collector:
                     st.failures += 1
                 st.last_fetch = finished
                 remaining = lowest_remaining(usage_mod.cached(aid), finished)
+                outcome = usage_health.classify(u, ok)
                 if engine == "codex":
                     busy = counts.get(aid, 0) > 0 or (remaining is not None and remaining < s.usage_low_remaining_percent)
                     # A 12-hour activation timer is not a freshness guarantee.
                     # Keep independent read RPCs conservative, including on failure.
                     base = CODEX_BUSY_SECONDS if busy else CODEX_IDLE_SECONDS
-                    delay = min(base * 2 ** min(st.failures, 8), float(s.usage_backoff_max_seconds)) if st.failures else base
-                    delay *= 1 - random.uniform(0, max(0.0, min(s.usage_poll_jitter, 0.9)))
+                    delay = jittered(s, failure_delay(s, st.failures, auth=outcome == "auth") if st.failures else base)
                 else:
-                    delay = interval_for(s, running=counts.get(aid, 0), remaining=remaining, failures=st.failures)
-                outcome = usage_health.classify(u, ok)
-                # Without a Retry-After header, still honor ordinary backoff
-                # for provider throttling. Manual queue requests cannot bypass it.
-                st.retry_not_before = (finished + max(0.0, u.retry_after_seconds)
-                    if u.retry_after_seconds is not None else finished + delay if outcome == "rate_limit" else 0.0)
-                st.next_due = max(finished + delay, st.retry_not_before)
+                    # A Muse window that reset while unused is normal, not a failure to back off from.
+                    delay = interval_for(s, running=counts.get(aid, 0), remaining=remaining,
+                                         failures=0 if is_muse_reset_idle else st.failures, auth=outcome == "auth")
+                if u.retry_after_seconds is not None:
+                    # The provider named the time; it wins over our own backoff, and
+                    # manual queue requests cannot bypass it.
+                    delay = max(1.0, u.retry_after_seconds)
+                    st.retry_not_before = finished + delay
+                else:
+                    # Without a Retry-After header, still honor ordinary backoff
+                    # for provider throttling. Manual queue requests cannot bypass it.
+                    st.retry_not_before = finished + delay if outcome == "rate_limit" else 0.0
+                st.next_due = finished + delay
                 if ok:
                     st.last_success = u.updated_at or finished
                 try:

@@ -55,14 +55,25 @@ def test_interval_normal_busy_low_remaining_and_backoff():
     assert col.interval_for(s, running=0, remaining=19, failures=0) == 90
     assert col.interval_for(s, running=0, remaining=20, failures=0) == 300
     assert col.interval_for(s, running=0, remaining=None, failures=0) == 300
-    assert [col.interval_for(s, running=0, remaining=50, failures=n) for n in (1, 2, 3, 9)] == [600, 1200, 1800, 1800]
+    # U03: 실패 백오프는 기본 주기와 무관하게 1/5/15/30분이다. 바쁜 계정도 같다.
+    assert [col.interval_for(s, running=0, remaining=50, failures=n) for n in (1, 2, 3, 4, 9)] == [60, 300, 900, 1800, 1800]
+    assert [col.interval_for(s, running=1, remaining=50, failures=n) for n in (1, 2, 3, 4)] == [60, 300, 900, 1800]
+    # 로그인이 필요한 실패는 곧 낫지 않으니 15분부터 시작한다.
+    assert [col.interval_for(s, running=0, remaining=50, failures=n, auth=True) for n in (1, 2, 3, 4)] == [900, 900, 900, 1800]
+    # 운영 상한 설정이 더 짧으면 그 값이 상한이다.
+    capped = s.model_copy(update={"usage_backoff_max_seconds": 600})
+    assert [col.interval_for(capped, running=0, remaining=50, failures=n) for n in (1, 2, 3, 4)] == [60, 300, 600, 600]
 
 
-def test_interval_jitter_stays_within_bounds():
-    s = get_settings().model_copy(update={"usage_poll_seconds": 300, "usage_poll_jitter": 0.15})
+def test_interval_jitter_only_shortens_so_it_never_exceeds_the_sla_ceiling():
+    s = get_settings().model_copy(update={"usage_poll_seconds": 300, "usage_poll_jitter": 0.15, "usage_backoff_max_seconds": 1800})
     rng = random.Random(1)
     vals = [col.interval_for(s, running=0, remaining=50, failures=0, rng=rng) for _ in range(200)]
-    assert min(vals) >= 300 * 0.85 and max(vals) <= 300 * 1.15 and len(set(vals)) > 50
+    assert min(vals) >= 300 * 0.85 and max(vals) <= 300 and len(set(vals)) > 50
+    for failures in (1, 2, 3, 4, 9):
+        nominal = col.failure_delay(s, failures)
+        got = [col.interval_for(s, running=0, remaining=50, failures=failures, rng=rng) for _ in range(200)]
+        assert max(got) <= nominal <= 1800 and min(got) >= nominal * 0.85
 
 
 def test_lowest_remaining_ignores_model_windows_and_new_windows():
@@ -130,11 +141,100 @@ async def test_tick_busy_account_is_polled_faster_and_failure_backs_off(client, 
     t = c._state[ids["claude"]].next_due
     await c.tick(t)
     assert c._state[ids["claude"]].failures == 1
-    assert 595 <= c._state[ids["claude"]].next_due - t <= 605  # 실패하면 두 배
+    assert c._state[ids["claude"]].next_due - t == pytest.approx(60, abs=1)  # 첫 실패는 1분 뒤 재시도
     ok["v"] = True
     t = c._state[ids["claude"]].next_due
     await c.tick(t)
     assert c._state[ids["claude"]].failures == 0
+
+
+async def _single_claude(client, auth, make_dir, monkeypatch):
+    ids = await _accounts(client, auth, make_dir)
+    for n in ("claude-2", "codex"):
+        await client.patch(f"/api/accounts/{ids[n]}", json={"enabled": False}, headers=auth)
+    monkeypatch.setattr(col, "GAP_SECONDS", (0, 0))
+    monkeypatch.setattr(get_settings(), "usage_poll_jitter", 0.0)
+    return ids["claude"]
+
+
+async def test_consecutive_failures_follow_the_one_five_fifteen_thirty_minute_schedule(client, auth, make_dir, monkeypatch):
+    aid = await _single_claude(client, auth, make_dir, monkeypatch)
+
+    async def fetch(a, engine, cdir):
+        return usage_mod.Usage(error="사용량 API 500: boom")
+
+    c = col.Collector(fetch)
+    t = time.time()
+    await c.tick(t)
+    t = c._state[aid].next_due
+    waits = []
+    for _ in range(6):
+        await c.tick(t)
+        st = c._state[aid]
+        waits.append(round(st.next_due - st.last_fetch))
+        assert st.retry_not_before == 0  # 429 가 아니면 사용자의 수동 요청이 백오프를 건너뛸 수 있다
+        t = st.next_due
+    assert waits == [60, 300, 900, 1800, 1800, 1800]
+
+
+async def test_auth_failure_waits_at_least_fifteen_minutes_not_one(client, auth, make_dir, monkeypatch):
+    aid = await _single_claude(client, auth, make_dir, monkeypatch)
+
+    async def fetch(a, engine, cdir):
+        return usage_mod.Usage(error="사용량 API 401: invalid token", login="missing")
+
+    c = col.Collector(fetch)
+    t = time.time()
+    await c.tick(t)
+    await c.tick(c._state[aid].next_due)
+    st = c._state[aid]
+    assert st.failures == 1 and st.next_due - st.last_fetch == pytest.approx(900, abs=1)
+
+
+async def test_retry_after_replaces_backoff_whether_shorter_or_longer(client, auth, make_dir, monkeypatch):
+    aid = await _single_claude(client, auth, make_dir, monkeypatch)
+    given = {"v": 20.0}
+
+    async def fetch(a, engine, cdir):
+        return usage_mod.Usage(error="사용량 API 429", retry_after_seconds=given["v"])
+
+    c = col.Collector(fetch)
+    await c.tick(time.time())
+    t = c._state[aid].next_due
+    for n in (1, 2, 3):  # 세 번 연속 실패해 백오프가 15분이 돼도 공급자가 20초라 했으면 20초
+        await c.tick(t)
+        st = c._state[aid]
+        assert st.failures == n
+        assert st.next_due - st.last_fetch == pytest.approx(20, abs=0.01)
+        assert st.retry_not_before == pytest.approx(st.next_due, abs=0.01)
+        t = st.next_due
+    given["v"] = 2400.0  # 백오프 상한(30분)보다 길게 요구하면 그 시간을 따른다
+    await c.tick(t)
+    st = c._state[aid]
+    assert st.next_due - st.last_fetch == pytest.approx(2400, abs=0.01)
+    assert st.retry_not_before == pytest.approx(st.next_due, abs=0.01)
+
+
+async def test_rate_limit_without_retry_after_uses_the_first_backoff_step_and_blocks_manual_requests(client, auth, make_dir, monkeypatch):
+    aid = await _single_claude(client, auth, make_dir, monkeypatch)
+    calls = []
+
+    async def fetch(a, engine, cdir):
+        calls.append(a)
+        return usage_mod.Usage(error="사용량 API 429")
+
+    c = col.Collector(fetch)
+    await c.tick(time.time())
+    t = c._state[aid].next_due
+    await c.tick(t)
+    st = c._state[aid]
+    assert st.retry_not_before - st.last_fetch == pytest.approx(60, abs=0.01)
+    assert (await client.post("/api/accounts/usage/requests", json={"ids": [str(aid)]}, headers=auth)).status_code == 202
+    n = len(calls)
+    await c.tick(t + 30)
+    assert len(calls) == n, "수동 요청도 429 백오프 안에서는 공급자를 부르지 않는다"
+    await c.tick(t + 61)
+    assert len(calls) == n + 1
 
 
 async def test_tick_refetches_right_after_known_reset_time(client, auth, make_dir, monkeypatch):
@@ -384,7 +484,7 @@ async def test_muse_backoff_is_cut_short_by_a_new_stream_observation(client, aut
     await c.tick(t0 + 5)  # first scheduled poll fails
     n = calls.count(muse)
     st = c._state[muse]
-    assert st.failures >= 1 and st.next_due - st.last_fetch >= 500, "backed off for ~10 min"
+    assert st.failures >= 1 and st.next_due - st.last_fetch >= 59, "backed off for the first 1-minute step"
     assert muse not in await c.tick(st.last_fetch + 10), "nothing new: stay in backoff"
     _stream_observation(muse, at=st.last_fetch + 1)  # a Muse run reported the new window
     assert muse not in await c.tick(st.last_fetch + col.MIN_REFETCH - 1), "no back-to-back refetch"
@@ -404,7 +504,7 @@ async def test_muse_backoff_ignores_observations_older_than_the_last_poll(client
     await c.tick(t0 + 5)
     st = c._state[muse]
     _stream_observation(muse, age=3600)  # replayed history, not news
-    assert muse not in await c.tick(st.last_fetch + 120)
+    assert muse not in await c.tick(st.last_fetch + 40)  # past MIN_REFETCH, still inside the 1-minute backoff
     await usage_store.flush()
 
 
@@ -425,7 +525,7 @@ async def test_other_engines_keep_plain_backoff_on_new_stream_values(client, aut
     st = c._state[ids["claude"]]
     assert st.failures == 1
     usage_mod.remember_stream(ids["claude"], [_w("five_hour", 5)])
-    assert ids["claude"] not in await c.tick(st.last_fetch + 120)
+    assert ids["claude"] not in await c.tick(st.last_fetch + 40)  # past MIN_REFETCH, still inside the 1-minute backoff
     await usage_store.flush()
 
 

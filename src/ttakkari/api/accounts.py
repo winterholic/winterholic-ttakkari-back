@@ -24,7 +24,7 @@ from ttakkari.audit import record
 from ttakkari.broker.policy import is_within
 from ttakkari.config import get_settings
 from ttakkari.models import AppSetting, EngineAccount, utcnow
-from ttakkari.runs import profiles
+from ttakkari.runs import profiles, usage_health
 from ttakkari.runs import usage as usage_mod
 from ttakkari.runs.manager import manager
 from ttakkari.security.auth import User, client_ip
@@ -388,6 +388,8 @@ class AccountUsageOut(BaseModel):
     execution_enabled: bool = True
     # 새 값을 읽는 조회가 아직 진행 중(요청 시간 초과로 마지막 값을 대신 준 경우 포함).
     refreshing: bool = False
+    collection: usage_health.Health | None = None
+    freshness: str | None = None
 
 
 # 느린 공급자(Muse·Antigravity 하위 프로세스) 하나가 응답 전체를 붙잡지 않게 요청당 기다리는 한도.
@@ -458,7 +460,12 @@ def _usage_out(i: int, a: EngineAccount, work_rank: dict[uuid.UUID, int], u: usa
     ) if is_muse or u.source != "api" else False
     muse_current = not is_muse or usage_mod.muse_quota_current(u, now)
     is_agy = a.engine == "antigravity"
-    aged = u.updated_at is None or now - u.updated_at > get_settings().usage_stale_seconds
+    stale_after = get_settings().usage_stale_seconds
+    if a.engine == "codex":
+        # Independent Codex idle collection is every 30 minutes; do not flag
+        # a normal interval as stale halfway through it.
+        stale_after = max(stale_after, 35 * 60)
+    aged = u.updated_at is None or now - u.updated_at > stale_after
     agy_expired = [w for w in u.windows if w.resets_at and w.resets_at <= now] if is_agy else []
     stale = aged or has_expired_exhausted or not muse_current or bool(agy_expired) or bool(u.error)
     valid_windows = [
@@ -556,13 +563,26 @@ async def usage_snapshot(_: User, db: Db) -> UsageSnapshotOut:
 
     ordered, work_rank = await _ordered_usage_accounts(db)
     requests = await usage_queue.pending(db)
+    health = await usage_health.load(db)
     await db.commit()
-    return UsageSnapshotOut(
-        accounts=[_usage_out(i, a, work_rank, usage_mod.cached(a.id) or usage_mod.Usage(),
-                             refreshing=a.id in requests or usage_mod.fetching(a.id))
-                  for i, a in ordered],
-        queue_enabled=get_settings().usage_poll_seconds > 0,
-    )
+    now = time.time()
+    accounts = []
+    for i, a in ordered:
+        u = usage_mod.cached(a.id) or usage_mod.Usage()
+        saved = health.get(a.id)
+        h = saved[1] if saved and saved[0] == usage_health.fingerprint(a.engine, a.config_dir) else None
+        # A recent failed collection must remain visible after a restart even
+        # when the usage history contains only successful samples.
+        if h and h.outcome not in (None, "ok") and (h.last_attempt_at or 0) >= (u.updated_at or 0):
+            from dataclasses import replace
+            messages = {"auth": "로그인 확인 필요", "rate_limit": "공급자 요청 제한", "timeout": "사용량 조회 시간 초과",
+                        "unobserved": "새 사용량 미관측", "error": "최근 사용량 수집 실패"}
+            u = replace(u, error=u.error or messages[h.outcome],
+                        login="missing" if h.outcome == "auth" else u.login)
+        row = _usage_out(i, a, work_rank, u, refreshing=a.id in requests or usage_mod.fetching(a.id))
+        accounts.append(row.model_copy(update={"collection": h, "freshness": usage_health.freshness(
+            u.updated_at, now, profiles.is_on(a) or profiles.is_on(a, "work"))}))
+    return UsageSnapshotOut(accounts=accounts, queue_enabled=get_settings().usage_poll_seconds > 0)
 
 
 class UsageRefreshIn(BaseModel):
@@ -767,6 +787,8 @@ async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: 
     if revived:
         # 다시 켜면 한도 대기도 풀어 바로 쓰게 한다.
         profiles.clear_cooldown(a.id)
+    if profile_changed:
+        await usage_health.discard(db, a.id)
     record(db, action="account.update", target_type="account", target_id=a.id, detail=data, ip=client_ip(request))
     await _commit(db)
     if profile_changed:
@@ -782,6 +804,7 @@ async def delete_account(account_id: uuid.UUID, _: User, db: Db, request: Reques
     from ttakkari.runs import usage_queue
 
     await usage_queue.discard(db, account_id)
+    await usage_health.discard(db, account_id)
     await db.delete(a)
     profiles.clear_cooldown(account_id)
     record(db, action="account.delete", target_type="account", target_id=account_id, detail={"name": a.name},

@@ -45,3 +45,35 @@ async def test_refresh_queue_rejects_unknown_and_disabled_collector(client, auth
     assert (await client.post("/api/accounts/usage/requests", json=body, headers=auth)).status_code == 503
     monkeypatch.setattr(get_settings(), "usage_poll_seconds", 300)
     assert (await client.post("/api/accounts/usage/requests", json=body, headers=auth)).status_code == 404
+
+
+async def test_retry_deadline_and_health_survive_collector_restart(client, auth, monkeypatch):
+    import time
+    monkeypatch.setattr(get_settings(), "usage_poll_seconds", 300)
+    rows = (await client.get("/api/accounts", headers=auth)).json()
+    aid = uuid.UUID(next(a["id"] for a in rows if a["engine"] == "claude"))
+    for row in rows:
+        if row["id"] != str(aid):
+            await client.patch(f"/api/accounts/{row['id']}", json={"enabled": False}, headers=auth)
+    body = {"ids": [str(aid)]}
+    assert (await client.post("/api/accounts/usage/requests", json=body, headers=auth)).status_code == 202
+    calls = []
+
+    async def limited(*args):
+        calls.append(args[0])
+        return usage.Usage(error="429 private provider text", retry_after_seconds=120)
+
+    now = time.time()
+    await usage_collector.Collector(limited).tick(now)
+    assert calls == [aid]
+    snap = (await client.get("/api/accounts/usage/snapshot", headers=auth)).json()
+    row = next(a for a in snap["accounts"] if a["id"] == str(aid))
+    assert row["collection"]["outcome"] == "rate_limit"
+    assert row["collection"]["retry_not_before"] == now + 120
+    assert row["refreshing"] is True
+    assert "private provider text" not in str(row["collection"])
+    restarted = usage_collector.Collector(limited)
+    await restarted.tick(now + 30)
+    assert calls == [aid]
+    await restarted.tick(now + 121)
+    assert calls == [aid, aid]

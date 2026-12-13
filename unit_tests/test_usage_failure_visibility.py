@@ -244,6 +244,12 @@ async def test_collector_retries_at_once_when_a_run_leaves_a_newer_observation(m
         return {}
 
     monkeypatch.setattr(usage_collector.usage_queue, "pending", no_requests)
+    monkeypatch.setattr(usage_collector.usage_health, "load", no_requests)
+
+    async def save_health(*args):
+        return True
+
+    monkeypatch.setattr(usage_collector.usage_health, "save", save_health)
     monkeypatch.setattr(profiles, "accounts", accounts)
     monkeypatch.setattr(profiles, "running_counts_async", counts)
     monkeypatch.setattr(profiles, "limited_until", lambda *_: None)

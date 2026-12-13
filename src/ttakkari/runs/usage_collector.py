@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from ttakkari.config import Settings, get_settings
 from ttakkari.db import sessionmaker
-from ttakkari.runs import profiles, usage_queue, usage_store
+from ttakkari.runs import profiles, usage_health, usage_queue, usage_store
 from ttakkari.runs import usage as usage_mod
 
 log = logging.getLogger(__name__)
@@ -42,6 +42,8 @@ class _State:
     failures: int = 0
     last_fetch: float = 0.0
     retry_not_before: float = 0.0
+    last_success: float | None = None
+    profile: str | None = None
 
 
 def lowest_remaining(u: usage_mod.Usage | None, now: float) -> float | None:
@@ -96,6 +98,7 @@ class Collector:
         now = now if now is not None else time.time()
         async with sessionmaker()() as db:
             requests = await usage_queue.pending(db)
+            history = await usage_health.load(db)
             accounts = await profiles.accounts(db)
             enabled = {a.id for a in accounts if profiles.is_on(a) or profiles.is_on(a, "work")}
             existing = {a.id for a in accounts}
@@ -121,9 +124,20 @@ class Collector:
                 except Exception as exc:  # noqa: BLE001
                     log.warning("subscription reservation check failed: %s", type(exc).__name__)
             st = self._state.get(aid)
+            identity = usage_health.fingerprint(engine, cdir)
+            if st is not None and st.profile is not None and st.profile != identity:
+                st = None
             if st is None:
                 # 시작 직후에 몰리지 않게 계정마다 몇 초씩 엇갈려 첫 수집을 한다.
-                self._state[aid] = st = _State(next_due=now + 1 + i * 3 + random.uniform(0, 2))
+                self._state[aid] = st = _State(next_due=now + 1 + i * 3 + random.uniform(0, 2), profile=identity)
+                saved = history.get(aid)
+                if saved and saved[0] == identity:
+                    h = saved[1]
+                    st.next_due = max(now, h.next_due_at or now)
+                    st.failures = h.consecutive_failures
+                    st.last_fetch = h.last_attempt_at or 0.0
+                    st.retry_not_before = h.retry_not_before
+                    st.last_success = h.last_success_at
             cached = usage_mod.cached(aid)
             # Antigravity 는 실패 뒤 마지막 관측값을 유지해 초기화 시각이 지난 창이 남는다. 실패가 이어지는 동안엔
             # 그 창이 매번 재조회를 부르지 않게 백오프를 따른다.
@@ -145,6 +159,7 @@ class Collector:
                 if results:
                     await asyncio.sleep(random.uniform(*GAP_SECONDS))
                 async with gate:
+                    began = time.monotonic()
                     try:
                         u = await self._fetch(aid, engine, cdir)
                     except Exception as exc:  # noqa: BLE001
@@ -156,7 +171,7 @@ class Collector:
                 if ok and profiles.auth_failed(aid):
                     profiles.clear_auth_failed(aid)
                 if not ok and u.error:
-                    log.warning("usage fetch failed (%s, failures=%d): %s", engine, st.failures + 1, u.error[:200])
+                    log.warning("usage fetch failed (%s, failures=%d): %s", engine, st.failures + 1, usage_health.classify(u, ok))
                 if ok:
                     st.failures = 0
                 elif is_muse_reset_idle:
@@ -176,6 +191,16 @@ class Collector:
                     delay = interval_for(s, running=counts.get(aid, 0), remaining=remaining, failures=st.failures)
                 st.retry_not_before = finished + u.retry_after_seconds if u.retry_after_seconds is not None else 0.0
                 st.next_due = max(finished + delay, st.retry_not_before)
+                if ok:
+                    st.last_success = u.updated_at or finished
+                try:
+                    health = usage_health.Health(last_attempt_at=finished, last_success_at=st.last_success,
+                        next_due_at=st.next_due, retry_not_before=st.retry_not_before,
+                        consecutive_failures=st.failures, duration_ms=round((time.monotonic() - began) * 1000),
+                        outcome=usage_health.classify(u, ok))
+                    await usage_health.save(aid, engine, cdir, health)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("usage health persistence failed: %s", type(exc).__name__)
                 if aid in requests and u.retry_after_seconds is None:
                     try:
                         await usage_queue.finish(aid, requests[aid])

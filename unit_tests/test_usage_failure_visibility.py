@@ -504,7 +504,7 @@ async def test_account_invalidation_fences_running_read_and_old_database_sample(
     monkeypatch.setattr(usage, "_fetch_claude", read)
     pending = asyncio.create_task(usage.usage_for(aid, "claude", "/old", refresh=True))
     await entered.wait()
-    usage.forget(aid)
+    usage.forget(aid, invalidate=True)
     usage.seed(aid, old, refresh=True)
     assert usage.cached(aid) is None
     fresh = await usage.usage_for(aid, "claude", "/new", refresh=True)

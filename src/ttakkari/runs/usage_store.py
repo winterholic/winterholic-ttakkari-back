@@ -54,9 +54,12 @@ def _decode_windows(payload: list) -> tuple[list[usage_mod.Window], dict[str, st
     return windows, unlimited
 
 
-async def record(account_id: uuid.UUID, u: usage_mod.Usage) -> bool:
+async def record(account_id: uuid.UUID, u: usage_mod.Usage, *, generation_token: object | None = None) -> bool:
     """측정값 한 개를 남긴다. 거의 같은 값이 막 남았으면 건너뛴다(True 면 남김)."""
     if not (u.windows or u.quota_unlimited):
+        return False
+    generation_token = generation_token if generation_token is not None else usage_mod.account_generation(account_id)
+    if not usage_mod.generation_current(account_id, generation_token):
         return False
     from ttakkari import generation
     now = time.time()
@@ -64,7 +67,9 @@ async def record(account_id: uuid.UUID, u: usage_mod.Usage) -> bool:
     prev = _last.get(account_id)
     if prev:
         age, same = now - prev[0], prev[1] == sig
-        if (same and age < SAME_VALUE_GAP) or (age < MIN_GAP and not generation.current):
+        previous_windows = {window[0]: window[1] for window in prev[1][0]}
+        decreased = any(w.key in previous_windows and w.percent < previous_windows[w.key] for w in u.windows)
+        if not decreased and ((same and age < SAME_VALUE_GAP) or (age < MIN_GAP and not generation.current)):
             return False
     _last[account_id] = (now, sig)
     async with sessionmaker()() as db:
@@ -74,6 +79,10 @@ async def record(account_id: uuid.UUID, u: usage_mod.Usage) -> bool:
             credits_balance=u.credits_balance, credits_error=u.credits_error))
         if generation.current:
             await generation.wake(db)
+        if not usage_mod.generation_current(account_id, generation_token):
+            _last.pop(account_id, None)
+            await db.rollback()
+            return False
         await db.commit()
     return True
 
@@ -84,14 +93,14 @@ def schedule_record(account_id: uuid.UUID, u: usage_mod.Usage) -> None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    t = loop.create_task(_safe_record(account_id, u))
+    t = loop.create_task(_safe_record(account_id, u, usage_mod.account_generation(account_id)))
     _tasks.add(t)
     t.add_done_callback(_tasks.discard)
 
 
-async def _safe_record(account_id: uuid.UUID, u: usage_mod.Usage) -> None:
+async def _safe_record(account_id: uuid.UUID, u: usage_mod.Usage, generation_token: object | None = None) -> None:
     try:
-        await record(account_id, u)
+        await record(account_id, u, generation_token=generation_token)
     except Exception as e:  # noqa: BLE001
         # 저장이 실패해도 수집·실행은 계속한다. 다음 값이 오면 다시 시도한다.
         _last.pop(account_id, None)

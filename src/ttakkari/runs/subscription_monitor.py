@@ -151,6 +151,10 @@ _codex_auth_retry_at: dict[tuple[uuid.UUID, str | None, object], float] = {}
 async def observe_codex(account_id: uuid.UUID, config_dir: str | None) -> usage.Usage:
     """Share read-only RPCs between the collector and the activation timer."""
     generation = usage.account_generation(account_id)
+    # Obsolete generations must not accumulate auth retry records indefinitely.
+    for old in list(_codex_auth_retry_at):
+        if old[0] == account_id and old[2] is not generation:
+            _codex_auth_retry_at.pop(old, None)
     key = (account_id, config_dir, generation)
     task = _codex_reads.get(key)
     if task is None:

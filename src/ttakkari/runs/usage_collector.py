@@ -50,7 +50,7 @@ def lowest_remaining(u: usage_mod.Usage | None, now: float) -> float | None:
     """5시간·주간 창의 가장 낮은 잔여 퍼센트. 초기화 시각이 지난 창은 새로 시작된 것으로 보고 뺀다."""
     left = [w.remaining_percent if w.remaining_percent is not None else 100 - w.percent
             for w in (u.windows if u else [])
-            if w.key in ("five_hour", "seven_day", "copilot_premium_interactions")
+            if (w.key in ("five_hour", "seven_day", "copilot_premium_interactions") or w.key.startswith("agy_"))
             and not (w.resets_at and w.resets_at <= now)]
     return min(left) if left else None
 
@@ -65,11 +65,11 @@ def interval_for(s: Settings, *, running: int, remaining: int | None, failures: 
     return base * (1 + (rng or random).uniform(-j, j))
 
 
-def reset_passed(u: usage_mod.Usage | None, now: float) -> bool:
+def reset_passed(u: usage_mod.Usage | None, now: float, last_fetch: float = 0.0) -> bool:
     """측정한 뒤에 초기화 시각이 지난 창이 있나."""
     if u is None or not u.updated_at:
         return False
-    return any(w.resets_at and u.updated_at < w.resets_at <= now for w in u.windows)
+    return any(w.resets_at and max(u.updated_at, last_fetch) < w.resets_at <= now for w in u.windows)
 
 
 class Collector:
@@ -141,8 +141,15 @@ class Collector:
             cached = usage_mod.cached(aid)
             # Antigravity 는 실패 뒤 마지막 관측값을 유지해 초기화 시각이 지난 창이 남는다. 실패가 이어지는 동안엔
             # 그 창이 매번 재조회를 부르지 않게 백오프를 따른다.
-            due = now >= st.next_due or ((engine not in ("antigravity", "codex") or st.failures == 0)
-                                         and reset_passed(cached, now) and now - st.last_fetch >= MIN_REFETCH)
+            due = now >= st.next_due or (st.failures == 0
+                                         and reset_passed(cached, now, st.last_fetch) and now - st.last_fetch >= MIN_REFETCH)
+            remaining = lowest_remaining(cached, now)
+            busy = counts.get(aid, 0) > 0 or (remaining is not None and remaining < s.usage_low_remaining_percent)
+            busy_interval = CODEX_BUSY_SECONDS if engine == "codex" else float(s.usage_poll_busy_seconds)
+            # A run that starts after a long idle reservation should not wait
+            # the entire idle interval for its next observation.
+            if busy and st.failures == 0 and st.last_fetch > 0:
+                due = due or now >= st.last_fetch + busy_interval
             # Muse 는 유휴 창을 생략하고, Claude 는 안 쓴 계정의 토큰이 만료돼 실패가 쌓이면 주기가 최대 30분까지 늘어난다.
             # 실행 스트림이 새 관측을 남기면 공급자가 값을 다시 주고 토큰도 갱신됐을 때이므로 백오프를 기다리지 않고 바로 확인한다.
             due = due or (engine in ("muse", "claude") and st.failures > 0 and now - st.last_fetch >= MIN_REFETCH
@@ -189,7 +196,11 @@ class Collector:
                     delay *= 1 - random.uniform(0, max(0.0, min(s.usage_poll_jitter, 0.9)))
                 else:
                     delay = interval_for(s, running=counts.get(aid, 0), remaining=remaining, failures=st.failures)
-                st.retry_not_before = finished + u.retry_after_seconds if u.retry_after_seconds is not None else 0.0
+                outcome = usage_health.classify(u, ok)
+                # Without a Retry-After header, still honor ordinary backoff
+                # for provider throttling. Manual queue requests cannot bypass it.
+                st.retry_not_before = (finished + max(0.0, u.retry_after_seconds)
+                    if u.retry_after_seconds is not None else finished + delay if outcome == "rate_limit" else 0.0)
                 st.next_due = max(finished + delay, st.retry_not_before)
                 if ok:
                     st.last_success = u.updated_at or finished
@@ -197,11 +208,11 @@ class Collector:
                     health = usage_health.Health(last_attempt_at=finished, last_success_at=st.last_success,
                         next_due_at=st.next_due, retry_not_before=st.retry_not_before,
                         consecutive_failures=st.failures, duration_ms=round((time.monotonic() - began) * 1000),
-                        outcome=usage_health.classify(u, ok))
+                        outcome=outcome)
                     await usage_health.save(aid, engine, cdir, health)
                 except Exception as exc:  # noqa: BLE001
                     log.warning("usage health persistence failed: %s", type(exc).__name__)
-                if aid in requests and u.retry_after_seconds is None:
+                if aid in requests and outcome != "rate_limit":
                     try:
                         await usage_queue.finish(aid, requests[aid])
                     except Exception as exc:  # noqa: BLE001

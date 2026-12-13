@@ -98,6 +98,12 @@ _account_generations: dict[uuid.UUID, object] = {}
 _invalidated_at: dict[uuid.UUID, float] = {}
 
 
+def freshness_seconds(engine: str) -> float:
+    configured = float(get_settings().usage_stale_seconds)
+    # Codex's independent read lane uses a 30-minute idle interval.
+    return max(configured, 35 * 60) if engine == "codex" else configured
+
+
 def account_generation(account_id: uuid.UUID) -> object:
     return _account_generations.setdefault(account_id, object())
 
@@ -275,9 +281,14 @@ async def _agy_command(command: str, config_dir: str | None = None) -> dict[str,
     try:
         stdout, _stderr = await asyncio.wait_for(proc.communicate(), AGY_TIMEOUT)
     except TimeoutError:
-        proc.kill()
-        await proc.wait()
-        raise TimeoutError("agy usage command timed out")
+        raise TimeoutError("agy usage command timed out") from None
+    finally:
+        # The outer fetch deadline or lifespan shutdown can cancel communicate.
+        # A cancelled usage request must not leave an agy child behind.
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
     if proc.returncode != 0:
         raise AgyCommandError(f"agy {command} exited {proc.returncode}", _agy_error_detail(stdout))
     try:
@@ -309,13 +320,13 @@ async def _fetch_antigravity(config_dir: str | None = None) -> Usage:
         usage_body, credits_body = await asyncio.gather(*commands, return_exceptions=True)
         if isinstance(usage_body, BaseException):
             if isinstance(usage_body, AgyCommandError) and _agy_auth_lost(usage_body.detail):
-                return Usage(error=AGY_LOGIN_LOST)
+                return Usage(error=AGY_LOGIN_LOST, login="missing")
             return Usage(error=f"Antigravity quota 조회 실패({type(usage_body).__name__})")
         windows = windows_from_antigravity(usage_body)
         if not windows:
             response = str(usage_body.get("response") or "").lower()
             if usage_body.get("status") != "SUCCESS" and _agy_auth_lost(response):
-                return Usage(error=AGY_LOGIN_LOST)
+                return Usage(error=AGY_LOGIN_LOST, login="missing")
             return Usage(error="Antigravity CLI quota 응답을 읽지 못했어요")
         credits = None if isinstance(credits_body, BaseException) else credits_from_antigravity(credits_body)
         credits_error = None
@@ -324,7 +335,7 @@ async def _fetch_antigravity(config_dir: str | None = None) -> Usage:
             no_info = isinstance(credits_body, AgyCommandError) and "no credits info" in credits_body.detail.lower()
             credits_error = "이 계정에는 Antigravity AI 크레딧 정보가 없어요" if no_info else "Antigravity 크레딧 조회 실패"
         return Usage(windows=windows, source="antigravity_cli", credits_balance=credits,
-                     credits_error=credits_error, updated_at=time.time())
+                     credits_error=credits_error, updated_at=time.time(), login="ok")
     except (OSError, RuntimeError, TimeoutError, TypeError, ValueError) as e:
         return Usage(error=f"Antigravity 조회 실패({type(e).__name__})")
 
@@ -810,7 +821,12 @@ def _ready_value(account_id: uuid.UUID, engine: str, config_dir: str | None, ref
             if p.account_id != account_id or not managed.is_ready(config_dir):
                 raise ValueError("not ready")
         except (ValueError, OSError):
-            return Usage(error="Antigravity isolation: profile is not ready; default quota was not queried")
+            # Fail closed even on the read-only snapshot path; discard a
+            # previous host/profile observation rather than expose its quota.
+            forget(account_id, invalidate=True)
+            error = Usage(error="Antigravity isolation: profile is not ready; default quota was not queried")
+            _cache[account_id] = (time.time(), error)
+            return error
     hit = _cache.get(account_id)
     if engine == "antigravity" and _agy_cache_roots.get(account_id) != config_dir:
         hit = None
@@ -824,6 +840,10 @@ def _ready_value(account_id: uuid.UUID, engine: str, config_dir: str | None, ref
         if hit and not refresh and time.time() - hit[0] < 12 * 3600:
             return hit[1]
         return None
+    if hit and hit[1].retry_after_seconds is not None:
+        remaining = hit[0] + hit[1].retry_after_seconds - time.time()
+        if remaining > 0:
+            return replace(hit[1], retry_after_seconds=remaining)
     if hit and not refresh and time.time() - hit[0] < ttl:
         cached_u = hit[1]
         now = time.time()
@@ -941,7 +961,8 @@ async def _fetch_live(account_id: uuid.UUID, engine: str, config_dir: str | None
         if not u.windows and prior and prior.source == "antigravity_cli" and prior.windows:
             # 조회 실패가 마지막 관측값을 지우면 안 된다: 화면이 창을 잃고, 한도가 찬 그룹의 차단도 풀린다.
             # 값은 그대로 두되 오류를 붙여 낡은 값으로 표시한다. updated_at 은 실제 관측 시각을 유지한다.
-            u = replace(prior, error=f"{u.error} · 마지막 관측값" if u.error else "Antigravity 새 사용량 미관측 · 마지막 관측값")
+            u = replace(prior, error=f"{u.error} · 마지막 관측값" if u.error else "Antigravity 새 사용량 미관측 · 마지막 관측값",
+                        login=u.login or prior.login)
             observed_now = False
     elif engine == "claude":
         u = await _fetch_claude(config_dir)
@@ -1190,9 +1211,11 @@ def cached(account_id: uuid.UUID) -> Usage | None:
     return hit[1] if hit else None
 
 
-def forget(account_id: uuid.UUID) -> None:
+def forget(account_id: uuid.UUID, *, invalidate: bool = False) -> None:
+    """Evict memory; identity changes additionally fence historical reseeding."""
     _account_generations[account_id] = object()
-    _invalidated_at[account_id] = time.time()
+    if invalidate:
+        _invalidated_at[account_id] = time.time()
     _cache.pop(account_id, None)
     _stream.pop(account_id, None)
     _agy_cache_roots.pop(account_id, None)

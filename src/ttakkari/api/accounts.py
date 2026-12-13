@@ -460,12 +460,7 @@ def _usage_out(i: int, a: EngineAccount, work_rank: dict[uuid.UUID, int], u: usa
     ) if is_muse or u.source != "api" else False
     muse_current = not is_muse or usage_mod.muse_quota_current(u, now)
     is_agy = a.engine == "antigravity"
-    stale_after = get_settings().usage_stale_seconds
-    if a.engine == "codex":
-        # Independent Codex idle collection is every 30 minutes; do not flag
-        # a normal interval as stale halfway through it.
-        stale_after = max(stale_after, 35 * 60)
-    aged = u.updated_at is None or now - u.updated_at > stale_after
+    aged = u.updated_at is None or now - u.updated_at > usage_mod.freshness_seconds(a.engine)
     agy_expired = [w for w in u.windows if w.resets_at and w.resets_at <= now] if is_agy else []
     stale = aged or has_expired_exhausted or not muse_current or bool(agy_expired) or bool(u.error)
     valid_windows = [
@@ -792,7 +787,7 @@ async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: 
     record(db, action="account.update", target_type="account", target_id=a.id, detail=data, ip=client_ip(request))
     await _commit(db)
     if profile_changed:
-        usage_mod.forget(a.id)
+        usage_mod.forget(a.id, invalidate=True)
     if revived:
         await manager.release_waiting()
     return _out(a)
@@ -810,7 +805,7 @@ async def delete_account(account_id: uuid.UUID, _: User, db: Db, request: Reques
     record(db, action="account.delete", target_type="account", target_id=account_id, detail={"name": a.name},
            ip=client_ip(request))
     await db.commit()
-    usage_mod.forget(account_id)
+    usage_mod.forget(account_id, invalidate=True)
 
 
 @router.post("/reorder", response_model=list[AccountOut])
@@ -856,7 +851,8 @@ async def codex_reset(account_id: uuid.UUID, _: User, db: Db, request: Request) 
         # 한도가 풀렸으니 쉬던 계정을 바로 다시 쓴다.
         profiles.clear_cooldown(a.id)
         await manager.release_waiting()
-    usage_mod.forget(a.id)
+    if outcome == "reset":
+        usage_mod.forget(a.id, invalidate=True)
     record(db, action="account.codex_reset", target_type="account", target_id=a.id,
            outcome="ok" if outcome in ("reset", "nothing_to_reset") else "error", detail={"outcome": outcome},
            ip=client_ip(request))

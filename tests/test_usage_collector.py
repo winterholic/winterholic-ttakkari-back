@@ -484,3 +484,28 @@ async def test_slow_claude_does_not_block_codex_observation(client, auth, make_d
     finally:
         release.set()
         await task
+
+
+def test_old_reset_does_not_force_repeated_reads_and_agy_low_quota_is_busy():
+    now = time.time()
+    observed = usage_mod.Usage(windows=[usage_mod.Window("five_hour", "5h", 100, int(now - 10))],
+                               updated_at=now - 30, source="api")
+    assert col.reset_passed(observed, now, now - 20)
+    assert not col.reset_passed(observed, now, now - 1)
+    agy = usage_mod.Usage(windows=[usage_mod.Window("agy_gemini_models_weekly", "Gemini", 95, int(now + 100), 5)])
+    assert col.lowest_remaining(agy, now) == 5
+
+
+async def test_quota_drop_is_persisted_without_waiting_for_history_dedup(client, auth, make_dir):
+    aid = (await _accounts(client, auth, make_dir))["claude"]
+    assert await usage_store.record(aid, _u(_w("seven_day", 90)))
+    assert await usage_store.record(aid, _u(_w("seven_day", 2)))
+    assert [row.windows[0]["percent"] for row in await _samples(aid)] == [90, 2]
+
+
+async def test_pending_history_write_from_invalidated_account_is_discarded(client, auth, make_dir):
+    aid = (await _accounts(client, auth, make_dir))["claude"]
+    token = usage_mod.account_generation(aid)
+    usage_mod.forget(aid, invalidate=True)
+    assert not await usage_store.record(aid, _u(_w("seven_day", 90)), generation_token=token)
+    assert not await _samples(aid)

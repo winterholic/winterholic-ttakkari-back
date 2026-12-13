@@ -64,7 +64,7 @@ def test_newer_quota_observation_can_release_an_obsolete_provider_reset(fresh, n
     after = measured - 1 if newer else measured + 1
     usage.seed(aid, usage.Usage(windows=[usage.Window("seven_day", "weekly", 100 - remaining,
                                                               int(now + 86400))],
-                               updated_at=measured), refresh=True)
+                               updated_at=measured, source="api"), refresh=True)
     assert profiles.reconcile_observed_cooldown(prof, observed_after=after) is expected
     assert bool(profiles.cooldown_until(aid)) is not expected
 
@@ -575,3 +575,22 @@ async def test_future_quota_wait_survives_restart_and_generation_change_without_
         assert manager.is_waiting(run_id)
         assert run_id not in manager._handles
         assert not agent_calls()
+
+
+def test_quota_recovery_does_not_clear_auth_or_unverified_observation(monkeypatch):
+    monkeypatch.setattr(profiles, "_persist", lambda: None)
+    aid = uuid.uuid4()
+    prof = profiles.Profile(aid, "quota recovery", "codex")
+    now = time.time()
+    profiles.cool_down(aid, 3600)
+    windows = [usage.Window("seven_day", "weekly", 10, int(now + 86400))]
+    try:
+        usage.publish_live_observation(aid, usage.Usage(windows=windows, source="session_log", updated_at=now))
+        assert not profiles.reconcile_observed_cooldown(prof, observed_after=now - 1)
+        usage.publish_live_observation(aid, usage.Usage(windows=windows, source="api", updated_at=now + 0.1))
+        profiles.mark_auth_failed(aid)
+        assert not profiles.reconcile_observed_cooldown(prof, observed_after=now - 1)
+        assert profiles.cooldown_until(aid)
+    finally:
+        profiles.clear_auth_failed(aid)
+        usage.forget(aid)

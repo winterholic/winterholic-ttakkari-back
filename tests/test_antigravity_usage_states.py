@@ -427,3 +427,36 @@ async def test_agy_auth_or_timeout_message_is_not_login_lost(monkeypatch):
 
     monkeypatch.setattr(usage, "_agy_command", fake)
     assert (await usage._fetch_antigravity()).error != usage.AGY_LOGIN_LOST
+
+
+async def test_cancelled_agy_read_reaps_cli(monkeypatch):
+    import asyncio
+    entered = asyncio.Event()
+
+    class Process:
+        returncode = None
+        killed = False
+
+        async def communicate(self):
+            entered.set()
+            await asyncio.Event().wait()
+
+        def kill(self):
+            self.killed = True
+
+        async def wait(self):
+            self.returncode = -9
+            return self.returncode
+
+    proc = Process()
+
+    async def create(*args, **kwargs):
+        return proc
+
+    monkeypatch.setattr(usage.asyncio, "create_subprocess_exec", create)
+    task = asyncio.create_task(usage._agy_command("usage"))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert proc.killed and proc.returncode == -9

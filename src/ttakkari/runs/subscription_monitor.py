@@ -6,6 +6,7 @@ outcomes: a crash after that marker never replays the model request.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -143,12 +144,39 @@ async def notify_result(account_id: uuid.UUID, cycle: int, outcome: dict) -> Non
         log.warning("subscription notification failed: %s", type(exc).__name__)
 
 
+_codex_reads: dict[tuple[uuid.UUID, str | None], asyncio.Task[usage.Usage]] = {}
+
+
+async def observe_codex(account_id: uuid.UUID, config_dir: str | None) -> usage.Usage:
+    """Share read-only RPCs between the collector and the activation timer."""
+    key = (account_id, config_dir)
+    task = _codex_reads.get(key)
+    if task is None:
+        async def run() -> usage.Usage:
+            try:
+                observed = await asyncio.wait_for(read_usage(config_dir), 70.0)
+            except TimeoutError:
+                observed = usage.Usage(error="Codex subscription observation timeout")
+            usage.publish_live_observation(account_id, observed)
+            return observed
+
+        task = asyncio.create_task(run())
+        _codex_reads[key] = task
+
+        def done(finished: asyncio.Task[usage.Usage]) -> None:
+            if _codex_reads.get(key) is finished:
+                del _codex_reads[key]
+            if not finished.cancelled() and finished.exception() is not None:
+                log.warning("Codex observation failed: %s", type(finished.exception()).__name__)
+
+        task.add_done_callback(done)
+    return await asyncio.shield(task)
+
+
 async def _observe(account_id, engine, config_dir):
     if engine == "antigravity":
         return await usage.usage_for(account_id, engine, config_dir, refresh=True)
-    observed = await read_usage(config_dir)
-    usage.publish_live_observation(account_id, observed)
-    return observed
+    return await observe_codex(account_id, config_dir)
 
 
 async def check(account_id: uuid.UUID, *, now: float, schedule_id: str | None = None,

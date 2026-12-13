@@ -26,3 +26,8 @@ Codex, Claude Code, Antigravity의 다중 계정 사용량·인증·비정기 �
 ## 성능/완료 기준 (목표, 미측정)
 캐시 API p95 <=200ms, 초기 표시 <=500ms, 중복 수집/계정 인증 충돌/잔존 CLI 0, 정상 조회 가능 시 비정기 reset 30분 내 반영. 기존 작업 실행 지연과 CPU/메모리 비교. 공급자 상태 불량/재로그인 필요 시 freshness 보장 대신 명확한 상태 및 재시도. 
 CI/실기기 결과 없이 완료 표시하지 않는다. U01은 코드/테스트 작성 완료이며 실행 검증은 아직 수행하지 않았다. 자동 활성화 정책과 외부 서비스 호출 변경은 fixture 및 Mac 검증 후 통합한다.
+
+## 2026-12-13 — U02 first slice
+- [x] Collector uses provider-serialized lanes with a global limit of three simultaneous reads; independent provider failures do not stop other reads. Tick overlap serialized, production scheduling uses completion time, quota-wait reconsideration coalesced once per batch.
+- [x] Enabled Codex accounts have independent read-only RPC observations (30m idle/5m busy, negative jitter); same account RPC is shared with existing durable subscription check. Existing activation timer and dispatch fence unchanged. Legacy live HTTP read path remains separate until U06; global limit applies to collector only.
+- [ ] Full coordinator lifecycle, persisted read schedule, identity-change fence, per-provider Retry-After and UI enqueue still pending. Other providers retain configured periods. Test execution and runtime validation pending.

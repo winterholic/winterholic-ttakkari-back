@@ -457,3 +457,30 @@ def test_burn_rate_uses_latest_decrease_when_reset_time_is_missing():
               usage_store.Point(now - 300, 4, None),
               usage_store.Point(now, 9, None)]
     assert usage_store.burn_rate(points, "five_hour", current, now) == 60.0
+
+
+async def test_slow_claude_does_not_block_codex_observation(client, auth, make_dir, monkeypatch):
+    ids = await _accounts(client, auth, make_dir)
+    await client.patch(f"/api/accounts/{ids['claude-2']}", json={"enabled": False}, headers=auth)
+    monkeypatch.setattr(col, "GAP_SECONDS", (0, 0))
+    claude_entered, codex_done, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def fetch(aid, engine, cdir):
+        if engine == "claude":
+            claude_entered.set()
+            await release.wait()
+        elif engine == "codex":
+            codex_done.set()
+        return _u(_w("five_hour", 20))
+
+    collector = col.Collector(fetch)
+    now = time.time()
+    await collector.tick(now)
+    task = asyncio.create_task(collector.tick(now + 60))
+    try:
+        await asyncio.wait_for(claude_entered.wait(), 2)
+        await asyncio.wait_for(codex_done.wait(), 2)
+        assert not task.done()
+    finally:
+        release.set()
+        await task

@@ -451,7 +451,9 @@ def maintenance_jobs(s) -> list[tuple[str, object, float]]:
     if s.reminder_scan_seconds > 0:
         jobs += [("reminders", _reminders, s.reminder_scan_seconds), ("weather", _weather, s.reminder_scan_seconds)]
     if s.usage_poll_seconds > 0:
+        from ttakkari.runs.usage_alerts import scan as usage_alert_scan
         jobs.append(("usage", Collector().tick, TICK_SECONDS))
+        jobs.append(("usage-health-alerts", usage_alert_scan, 3600))
     if s.resource_sample_seconds > 0:
         from ttakkari.resource_history import collect_once
         jobs.append(("resource-history", collect_once, s.resource_sample_seconds))

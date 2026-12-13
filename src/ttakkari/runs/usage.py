@@ -77,9 +77,15 @@ class Usage:
     # Codex's explicit included-usage permission. Unknown is never reset confirmation.
     ordinary_usage_allowed: bool | None = None
     retry_after_seconds: float | None = None  # provider-directed backoff, not an auth failure
+    # Internal read origin for persistent profile-change fencing, never exported.
+    read_started_at: float | None = field(default=None, repr=False, compare=False)
+    read_profile: tuple[str, str | None] | None = field(default=None, repr=False, compare=False)
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        result.pop("read_started_at", None)
+        result.pop("read_profile", None)
+        return result
 
 
 def muse_quota_current(u: Usage, now: float) -> bool:
@@ -976,6 +982,7 @@ async def _fetch_live(account_id: uuid.UUID, engine: str, config_dir: str | None
         u = await _codex_usage_or_log(config_dir)
     if not generation_current(account_id, generation):
         return Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
+    u = replace(u, read_started_at=started_at, read_profile=(engine, config_dir))
     if engine in ("claude", "codex"):
         return publish_live_observation(account_id, u, generation=generation, started_at=started_at,
                                         emit=observed_now and u.source == "api")
@@ -1220,6 +1227,13 @@ def forget(account_id: uuid.UUID, *, invalidate: bool = False) -> None:
     _stream.pop(account_id, None)
     _agy_cache_roots.pop(account_id, None)
     _copilot_cache_roots.pop(account_id, None)
+
+
+def apply_invalidation(account_id: uuid.UUID, at: float) -> None:
+    if at <= _invalidated_at.get(account_id, 0.0):
+        return
+    forget(account_id)
+    _invalidated_at[account_id] = at
 
 
 def clear_cache() -> None:

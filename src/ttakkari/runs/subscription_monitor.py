@@ -175,6 +175,8 @@ async def observe_codex(account_id: uuid.UUID, config_dir: str | None) -> usage.
                 observed = usage.Usage(error="Codex subscription observation timeout")
             if not usage.generation_current(account_id, generation):
                 return usage.Usage(error="계정이 변경되어 이전 사용량 조회를 폐기했어요")
+            from dataclasses import replace
+            observed = replace(observed, read_started_at=started_at, read_profile=("codex", config_dir))
             usage.publish_live_observation(account_id, observed, generation=generation, started_at=started_at)
             # The activation policy must inspect the actual RPC result, never a
             # retained historical value on failure.

@@ -554,11 +554,12 @@ class UsageSnapshotOut(BaseModel):
 @router.get("/usage/snapshot", response_model=UsageSnapshotOut)
 async def usage_snapshot(_: User, db: Db) -> UsageSnapshotOut:
     """One snapshot for the whole screen. No provider reads or scheduling."""
-    from ttakkari.runs import usage_queue
+    from ttakkari.runs import usage_epoch, usage_queue
 
     ordered, work_rank = await _ordered_usage_accounts(db)
     requests = await usage_queue.pending(db)
     health = await usage_health.load(db)
+    await usage_epoch.sync(db)
     await db.commit()
     now = time.time()
     accounts = []
@@ -745,7 +746,9 @@ async def subscription_action(account_id: uuid.UUID, action: Literal["refresh", 
 
 @router.patch("/{account_id}", response_model=AccountOut)
 async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: Db, request: Request) -> AccountOut:
-    a = await _get(db, account_id)
+    a = await db.get(EngineAccount, account_id, with_for_update=True)
+    if a is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "계정이 없습니다.")
     data = body.model_dump(exclude_unset=True)
     profile_changed = "config_dir" in data and data["config_dir"] != a.config_dir
     if a.engine == "antigravity" and "config_dir" in data and data['config_dir'] != a.config_dir:
@@ -782,12 +785,16 @@ async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: 
     if revived:
         # 다시 켜면 한도 대기도 풀어 바로 쓰게 한다.
         profiles.clear_cooldown(a.id)
+    boundary = None
     if profile_changed:
+        from ttakkari.runs import usage_epoch, usage_queue
         await usage_health.discard(db, a.id)
+        await usage_queue.discard(db, a.id)
+        boundary = await usage_epoch.advance(db, a.id)
     record(db, action="account.update", target_type="account", target_id=a.id, detail=data, ip=client_ip(request))
     await _commit(db)
-    if profile_changed:
-        usage_mod.forget(a.id, invalidate=True)
+    if boundary is not None:
+        usage_mod.apply_invalidation(a.id, boundary)
     if revived:
         await manager.release_waiting()
     return _out(a)
@@ -795,11 +802,14 @@ async def patch_account(account_id: uuid.UUID, body: AccountPatch, _: User, db: 
 
 @router.delete("/{account_id}", status_code=204)
 async def delete_account(account_id: uuid.UUID, _: User, db: Db, request: Request) -> None:
-    a = await _get(db, account_id)
-    from ttakkari.runs import usage_queue
+    a = await db.get(EngineAccount, account_id, with_for_update=True)
+    if a is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "계정이 없습니다.")
+    from ttakkari.runs import usage_epoch, usage_queue
 
     await usage_queue.discard(db, account_id)
     await usage_health.discard(db, account_id)
+    await usage_epoch.discard(db, account_id)
     await db.delete(a)
     profiles.clear_cooldown(account_id)
     record(db, action="account.delete", target_type="account", target_id=account_id, detail={"name": a.name},

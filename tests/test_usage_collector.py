@@ -509,3 +509,27 @@ async def test_pending_history_write_from_invalidated_account_is_discarded(clien
     usage_mod.forget(aid, invalidate=True)
     assert not await usage_store.record(aid, _u(_w("seven_day", 90)), generation_token=token)
     assert not await _samples(aid)
+
+
+async def test_persistent_profile_boundary_blocks_old_history_after_restart(client, auth, make_dir):
+    from ttakkari.runs import usage_epoch
+    aid = (await _accounts(client, auth, make_dir))["claude"]
+    before = _u(_w("seven_day", 95))
+    assert await usage_store.record(aid, before)
+    async with sessionmaker()() as db:
+        await usage_epoch.advance(db, aid)
+        await db.commit()
+    usage_mod.clear_cache()
+    async with sessionmaker()() as db:
+        await usage_store.load_latest(db, refresh=True)
+    assert usage_mod.cached(aid) is None
+    late = _u(_w("seven_day", 98))
+    late.read_started_at = before.updated_at
+    assert not await usage_store.record(aid, late)
+    fresh = _u(_w("seven_day", 5))
+    fresh.read_started_at = fresh.updated_at
+    assert await usage_store.record(aid, fresh)
+    usage_mod.clear_cache()
+    async with sessionmaker()() as db:
+        await usage_store.load_latest(db, refresh=True)
+    assert usage_mod.cached(aid).windows[0].percent == 5

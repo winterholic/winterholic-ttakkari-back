@@ -18,7 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from ttakkari.db import sessionmaker
-from ttakkari.models import AccountUsageSample
+from ttakkari.models import AccountUsageSample, EngineAccount
+from ttakkari.runs import usage_epoch
 from ttakkari.runs import usage as usage_mod
 
 log = logging.getLogger(__name__)
@@ -71,8 +72,18 @@ async def record(account_id: uuid.UUID, u: usage_mod.Usage, *, generation_token:
         decreased = any(w.key in previous_windows and w.percent < previous_windows[w.key] for w in u.windows)
         if not decreased and ((same and age < SAME_VALUE_GAP) or (age < MIN_GAP and not generation.current)):
             return False
-    _last[account_id] = (now, sig)
     async with sessionmaker()() as db:
+        # Serialize durable observations with profile edits, and reject reads
+        # that started on an old profile even if they completed after its edit.
+        account = await db.get(EngineAccount, account_id, with_for_update=True)
+        if account is None:
+            return False
+        boundary = await usage_epoch.cutoff(db, account_id)
+        if (u.updated_at or now) < boundary or (u.read_started_at is not None and u.read_started_at < boundary):
+            return False
+        if u.read_profile is not None and u.read_profile != (account.engine, account.config_dir):
+            return False
+        _last[account_id] = (now, sig)
         db.add(AccountUsageSample(
             account_id=account_id, measured_at=datetime.fromtimestamp(u.updated_at or now, UTC), source=u.source or "api",
             plan=u.plan, windows=_window_payload(u),
@@ -130,6 +141,7 @@ def install() -> None:
 
 async def load_latest(db: AsyncSession, *, refresh: bool = False) -> int:
     """계정별 마지막 측정값으로 메모리 캐시를 채운다(재시작 직후 account_usage 가 비지 않게)."""
+    await usage_epoch.sync(db)
     newest = select(AccountUsageSample.account_id, func.max(AccountUsageSample.measured_at).label("m")).group_by(
         AccountUsageSample.account_id).subquery()
     rows = list(await db.scalars(select(AccountUsageSample).join(

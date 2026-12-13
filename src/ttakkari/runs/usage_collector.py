@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from ttakkari.config import Settings, get_settings
 from ttakkari.db import sessionmaker
-from ttakkari.runs import profiles, usage_health, usage_queue, usage_store
+from ttakkari.runs import profiles, usage_epoch, usage_health, usage_queue, usage_store
 from ttakkari.runs import usage as usage_mod
 
 log = logging.getLogger(__name__)
@@ -99,6 +99,10 @@ class Collector:
         async with sessionmaker()() as db:
             requests = await usage_queue.pending(db)
             history = await usage_health.load(db)
+            # In production the active generation may have changed another
+            # process's profile since our last tick.
+            if real_clock:
+                await usage_epoch.sync(db)
             accounts = await profiles.accounts(db)
             enabled = {a.id for a in accounts if profiles.is_on(a) or profiles.is_on(a, "work")}
             existing = {a.id for a in accounts}

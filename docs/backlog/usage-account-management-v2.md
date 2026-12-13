@@ -69,3 +69,65 @@ Commit 3776ae5: both push and PR CI installed Python/locked dependencies and Pos
 
 ### Second hosted verification result
 85e04ab: 117/117 unit tests passed; 138/139 isolated PostgreSQL integration tests passed. Remaining failing sink test supplied None as the config root for claude-2, although its DB profile has an explicit directory. The new durable identity fence correctly rejected the observation. Updated fixture to explicitly assert rejection for the wrong root and then persist the correct-root observation. No production identity fence weakened. Frontend quality passed; Chromium browser passed; WebKit mobile chat S3 reported 39px anchor jitter. Chat-scroll code is unchanged on the usage branch; retry WebKit before assigning causality or changing unrelated scroll logic. Reverification pending.
+
+## Mac 실환경 검증: 실계정·CLI (2026-12-13, 부분 완료)
+환경: Mac Studio, HEAD 542037f0 기준 worktree, 격리 백엔드. 운영 백엔드·운영 DB·launchd·실행 중 에이전트는 건드리지 않았다. 제품 코드 변경 없음(실측으로 확정한 제품 결함 없음).
+
+### 1. 격리 기동 방법(실행·확인함)
+- 격리 PostgreSQL 17 + pgvector 0.8.7을 `/tmp/ttk-usage-live/data`에 initdb, 포트 55432(127.0.0.1)로 기동. macOS에서는 `LC_ALL=en_US.UTF-8` 없이 `pg_ctl start`가 "postmaster became multithreaded during startup"으로 실패한다.
+  `LC_ALL=en_US.UTF-8 pg_ctl -D /tmp/ttk-usage-live/data -o "-p 55432 -c listen_addresses=127.0.0.1 -c unix_socket_directories=/tmp/ttk-usage-live/sock -c fsync=off" start`
+- DB `ttk_usage_live` 생성 후 `uv run --locked python -m ttakkari.cli migrate`(0080까지 적용 확인).
+- 환경은 `tests/conftest.py`와 같은 격리 값(`TTAKKARI_NO_ENV_FILE=1`, 별도 `TTAKKARI_HOME`, 보조 루프 0, `TTAKKARI_USAGE_POLL_SECONDS` 기본 300으로 수집기 켬). 운영 포트 8791과 다른 18791로 기동:
+  `uv run --locked python scripts/usage_live/launch.py 18791`
+- `scripts/usage_live/launch.py`는 운영 포트·`ttakkari` DB를 거부하고, 모든 하위 프로세스와 httpx 요청을 JSONL로 남긴다(토큰·경로 원문 없이 해시 8자리). 허용 밖 호출은 실행하지 않는다: claude 등 추론 가능 CLI, `codex app-server` 이외의 codex 호출, `agy --print /usage|/credits` 이외의 agy, 공급자 사용량 GET 이외의 HTTP(reset credit consume 같은 POST 포함).
+  - 주의: uvicorn[standard]는 uvloop를 써서 asyncio 하위 프로세스가 `subprocess.Popen`을 거치지 않는다. 처음 기동에서는 Popen만 감싸 `codex app-server` 한 번이 기록·차단 없이 지나갔다(합성 디렉터리, 추론 아님). `asyncio.create_subprocess_exec`도 감싸도록 고치고 재기동했다. 이후 수치는 재기동 뒤 값이다.
+- 호출: 격리 JWT(`issue_access_token`)로 `GET /api/accounts/usage/snapshot`(200, 계정 4개), `POST /api/accounts/usage/requests`(202). ps 비교는 `scripts/usage_live/psdiff.py`, config_dir 변경 감지는 `scripts/usage_live/snap.py`(실계정에는 사용하지 못함, 아래 참고).
+
+### 2. 계정별 snapshot·수동 갱신 결과
+실계정(Codex, Claude, Antigravity)은 **격리 백엔드로 조회하지 못했다(미확인)**. 계정 config_dir 접근을 실행 환경 가드(`ttakkari 보호 영역 접근 차단`)가 막았고, 같은 대상을 다른 방법으로 우회하지 않았다. 아래 합성 계정은 `/tmp/ttk-usage-live/synth/*`의 빈 디렉터리(로그인 없음)로, 코드 경로와 프로세스 동작만 실측한 통제군이다. 실계정 값이 아니다.
+
+| 계정(마스킹) | 공급자 | 갱신 경로 | 결과 | 관측 |
+|---|---|---|---|---|
+| synth-codex-1 | codex | POST requests, 수집기 | auth_required 계열(`login=missing`, outcome=auth) | 2026-12-13 18:3x KST |
+| synth-codex-2 | codex | 동일 | 동일 | 동일 |
+| synth-claude-1·2 | claude | 동일 | auth_required 계열(`로그인 토큰을 찾지 못했어요`, 네트워크 호출 없음) | 동일 |
+
+성공·429·unknown(공급자 응답)은 실계정 조회를 못 해 **미확인**.
+
+운영(구버전, V2 아님) 백엔드의 읽기 전용 API 값만 참고로 적는다. 이 빌드에는 `/usage/snapshot`이 없어(HTTP 404) V2 snapshot 비교는 불가능하다.
+- 계정 인증 상태(`GET /api/accounts`): Claude 2개 ok, Codex 3개 ok, Antigravity a=`auth_expired`/`login=missing`, b=`identity_mismatch`/`login=missing`, c=`login=unknown`.
+- 캐시(`GET /api/accounts/usage/cached`) 관측 연령: Claude 운영 계정 0분(stream), Codex 약 241분(api), Antigravity 12589·17042·14694분(마지막 측정 8일 이상 전, 조회 실패 유지).
+- Antigravity 두 계정은 프로필이 ready가 아니라 V2 코드(`usage._ready_value`)에서는 CLI를 띄우지 않고 "profile is not ready"로 닫힌다(코드 읽기, 미실측).
+
+### 3. 같은 공급자 다중 계정 교차 오염
+- 합성 Codex 2개 계정의 spawn 기록에서 `CODEX_HOME` 해시가 계정마다 달랐고(56b2bced, d702fabd), 한 계정 요청이 다른 계정의 CODEX_HOME으로 spawn한 사례는 0건(실측, 총 7회).
+- 합성 Claude 2개는 계정마다 키체인 항목 조회가 한 번씩만 발생했다(`security` 호출 2회).
+- 실계정 교차 오염은 **미확인**. 단서 하나: 운영 구버전 캐시에서 Claude `890cf835`(전용 config_dir)와 `ed2caf7f`(기본 `~/.claude`, 비활성)의 창 값과 측정 연령이 같다. 같은 로그인이라 같은 값일 수 있고 캐시 키 공유일 수도 있어 확인 필요(V2 아님).
+
+### 4. 프로세스 누수와 중복 호출(합성 계정, 실측)
+| 시나리오 | 요청 | CLI spawn | 갱신 전→후 자손 프로세스 | 비고 |
+|---|---|---|---|---|
+| 같은 codex 계정에 동시 POST 10개 | 10 | 2(읽기 1 + 로그인 미확인 시 1회 refresh 재시도) | 0→0 | 요청 10개가 한 읽기로 합류 |
+| 같은 계정 동시 POST 10개 다시(쿨다운 안) | 10 | 1 | 0→0 | refresh 재시도는 30분 쿨다운으로 생략 |
+| 다른 codex 계정 동시 POST 10개 | 10 | 2 | 0→0 | 계정마다 1회씩 |
+| 4개 계정 × 동시 POST 6개 | 24 | codex 각 1, claude 키체인 조회 각 1 | 0→0 | 계정당 중복 호출 0 |
+- 처리 지연: POST는 0.04~0.07초에 202(공급자 I/O 없음). 읽기는 수집기 tick(15초) 안에 끝났다.
+- 잔존 CLI: 격리 백엔드의 자손 프로세스는 모든 시점에서 0. `pgrep -fl "codex app-server"`에 남은 2개는 부모가 운영 실행기(`--disable hooks`)라 이 검증의 것이 아니다. 전역 CLI 수 14~16은 운영 Run 변동이다.
+- 로그인 없는 계정은 최초 1회 읽기+refresh 재시도로 CLI가 2번 뜬다. 30분 쿨다운 설계대로이고, 재로그인이 필요한 계정이 많으면 30분마다 계정당 2회다.
+- 실계정 동시 갱신 중복 호출과 Claude·Antigravity 프로세스 누수는 **미확인**(Claude 합성 계정은 CLI가 아니라 HTTP·키체인 경로라 spawn 없음, Antigravity 실행 경로는 합성 계정으로 만들지 못함).
+
+### 5. 운영 Run과의 간섭(config_dir mtime·해시)
+**미확인**. 운영 Claude Run 2개가 계정 `a088b7d5`의 config_dir를 쓰는 중이었으나(ps 환경 확인), 수집 전후 mtime·해시 비교는 보호 영역 가드로 막혀 수행하지 못했고 격리 백엔드는 실계정 디렉터리를 읽지 않았다. 코드 읽기에서 확인한 쓰기 경로(실측 아님):
+- Claude: 토큰이 만료 직전(60초)이거나 401이면 `_refresh_claude_login`이 `claude -p ok --model haiku`를 실행한다. **모델 추론 호출이고 CLI가 키체인·config_dir에 토큰을 쓴다.** 이번 검증 규칙(추론 금지)과 충돌하므로 격리 기동기가 막는다(이번 실행에서는 도달하지 않음). U05의 "불필요한 inference 금지·인증 복구 비용 정책"에서 정책을 정해야 한다.
+- Codex: `read_usage(refresh_token=True)`는 CLI가 auth.json을 갱신할 수 있고, 로그인 미확인이면 자동 1회 시도한다. app-server가 로그·sqlite도 쓴다(코드 읽기).
+- Antigravity: 관리 프로필의 `execution_env`가 `settings.json`·`config.json`을 매번 재작성한다(`_write_safe_settings`). 내용이 같아도 mtime이 바뀐다.
+
+### 6. 발견 사항
+- 제품 코드 결함으로 확정한 것 없음. 수정·회귀 테스트 없음.
+- 측정 도구 결함 1건 수정: 기동기 하위 프로세스 감시가 uvloop에서 빠지던 문제(위 1항).
+- 정책 확인 필요: Claude 갱신의 추론 호출(5항), Codex 미로그인 계정의 30분마다 2회 spawn(4항).
+
+### 장시간 관측 필요·미실행
+- 실계정 읽기 전용 조회, 계정별 mtime·해시, 실계정 동시 갱신: 보호 영역 가드 해제 또는 사용자가 직접 실행(`scripts/usage_live/*`) 후 재측정.
+- 회귀 게이트 `bash scripts/check_usage_v2.sh`는 이번 세션에서 실행하지 않았다(CI 256개 통과가 근거).
+- 72h soak, 429·Retry-After 실측, Antigravity CLI 경로, Run 도중 수집은 다른 작업 세션 또는 장시간 관측 항목.

@@ -22,6 +22,7 @@ import getpass
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -505,19 +506,33 @@ def _api_error_text(r: httpx.Response) -> str:
         detail = (err.get("message") if isinstance(err, dict) else err) or ""
     text = f"사용량 API {r.status_code}" + (f": {str(detail)[:160]}" if detail else "")
     retry = r.headers.get("retry-after")
-    return text + (f" · {retry}초 뒤 재시도 가능" if retry and retry.isdigit() else "")
+    seconds = _retry_after_seconds(retry) if retry and retry.isascii() and retry.isdigit() else None
+    return text + (f" · {int(seconds)}초 뒤 재시도 가능" if seconds is not None else "")
+
+
+# 공급자가 준 Retry-After 의 상한. 24시간 위험(freshness critical) 전에 한 번은 다시 확인하고, 수 시간짜리 실제 지시는
+# 그대로 따르려는 값이다. 이보다 길거나 inf/nan(400자리 숫자 헤더가 float 에서 inf 가 된다)이면 상한으로 줄인다.
+MAX_RETRY_AFTER_SECONDS = 6 * 3600.0
+
+
+def bounded_retry_after(seconds: float | None) -> float | None:
+    """Retry-After 초를 [0, 상한] 의 유한한 값으로. 숫자가 아니면(nan) None 이라 일반 백오프를 따른다."""
+    if seconds is None or math.isnan(seconds):
+        return None
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER_SECONDS)
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
     if not value:
         return None
     try:
-        if value.isdigit():
-            return float(value)
+        if value.isascii() and value.isdigit():
+            # 400자리 숫자도 float() 는 OverflowError 가 아니라 inf 를 돌려준다.
+            return bounded_retry_after(float(value))
         at = parsedate_to_datetime(value)
         if at.tzinfo is None:
             at = at.replace(tzinfo=UTC)
-        return max(0.0, at.timestamp() - time.time())
+        return bounded_retry_after(at.timestamp() - time.time())
     except (ValueError, TypeError, OverflowError):
         return None
 

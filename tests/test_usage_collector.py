@@ -215,6 +215,40 @@ async def test_retry_after_replaces_backoff_whether_shorter_or_longer(client, au
     assert st.retry_not_before == pytest.approx(st.next_due, abs=0.01)
 
 
+@pytest.mark.parametrize("given", [float("inf"), 1e300, 86400.0 * 365])
+async def test_unbounded_retry_after_is_capped_to_a_finite_deadline(client, auth, make_dir, monkeypatch, given):
+    aid = await _single_claude(client, auth, make_dir, monkeypatch)
+
+    async def fetch(a, engine, cdir):
+        return usage_mod.Usage(error="사용량 API 429", retry_after_seconds=given)
+
+    c = col.Collector(fetch)
+    await c.tick(time.time())
+    await c.tick(c._state[aid].next_due)
+    st = c._state[aid]
+    cap = usage_mod.MAX_RETRY_AFTER_SECONDS
+    assert st.retry_not_before - st.last_fetch == pytest.approx(cap, abs=0.01)
+    assert st.next_due - st.last_fetch == pytest.approx(cap, abs=0.01)
+    # 저장·복원하는 건강 정보에도 유한한 시각만 들어간다.
+    snap = (await client.get("/api/accounts/usage/snapshot", headers=auth)).json()
+    row = next(a for a in snap["accounts"] if a["id"] == str(aid))
+    assert row["collection"]["retry_not_before"] == pytest.approx(st.retry_not_before, abs=0.01)
+
+
+async def test_nan_retry_after_falls_back_to_ordinary_backoff(client, auth, make_dir, monkeypatch):
+    aid = await _single_claude(client, auth, make_dir, monkeypatch)
+
+    async def fetch(a, engine, cdir):
+        return usage_mod.Usage(error="사용량 API 429", retry_after_seconds=float("nan"))
+
+    c = col.Collector(fetch)
+    await c.tick(time.time())
+    await c.tick(c._state[aid].next_due)
+    st = c._state[aid]
+    assert st.next_due - st.last_fetch == pytest.approx(60, abs=0.01)
+    assert st.retry_not_before == pytest.approx(st.next_due, abs=0.01)
+
+
 async def test_rate_limit_without_retry_after_uses_the_first_backoff_step_and_blocks_manual_requests(client, auth, make_dir, monkeypatch):
     aid = await _single_claude(client, auth, make_dir, monkeypatch)
     calls = []

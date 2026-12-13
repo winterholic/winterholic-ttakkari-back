@@ -191,3 +191,9 @@ Commit 3776ae5: both push and PR CI installed Python/locked dependencies and Pos
 - 세대 런타임(executor)에서 `generation.wake` 로 수동 요청이 15초보다 빨리 처리되는지.
 - Codex RPC, Antigravity, Muse, Copilot 어댑터의 실제 주기와 백오프.
 - 한도 도달 계정을 10분 간격으로 늦추는 별도 정책(현재 busy 90초 주기).
+
+### Retry-After 상한 (독립 검증 반례 수정)
+- 반례: 400자리 숫자 `Retry-After` 는 `float()` 에서 OverflowError 없이 `inf` 가 되어 `retry_not_before`/`next_due` 에 그대로 들어갔다. 수정 전 코드로 재현하면 건강 정보 저장도 `DBAPIError` 로 실패한다. 아주 먼 HTTP-date 와 `1e300` 도 같은 경로다.
+- 상한: `usage.MAX_RETRY_AFTER_SECONDS = 6시간`. 근거: 2시간 지연·24시간 위험 freshness 기준(`usage_health`) 사이에 두어, 수 시간짜리 실제 지시는 따르되 어떤 헤더로도 24시간 위험 구간까지 조회를 막지 못하게 한다. 일반 백오프 상한(30분)보다는 길게 둬 공급자 지시 우선 원칙을 유지한다.
+- 적용 지점 2곳: 파싱(`usage._retry_after_seconds`, 오류 문구의 "N초 뒤" 포함)과 일정 반영(`usage_collector` 가 `bounded_retry_after` 로 inf/큰 값은 상한, nan 은 Retry-After 없음으로 보고 일반 백오프). 음수는 0.
+- 미결 정책(바꾸지 않음): 로그인 실패와 일반 실패가 같은 연속 실패 카운터를 공유한다. 로그인 실패 뒤 일반 실패가 오면 백오프 단계가 이어지는 것이 맞는지는 별도 결정이 필요하다.

@@ -217,10 +217,12 @@ class Collector:
                     # A Muse window that reset while unused is normal, not a failure to back off from.
                     delay = interval_for(s, running=counts.get(aid, 0), remaining=remaining,
                                          failures=0 if is_muse_reset_idle else st.failures, auth=outcome == "auth")
-                if u.retry_after_seconds is not None:
+                # inf/nan/huge values never reach the schedule; nan falls back to ordinary backoff.
+                retry_after = usage_mod.bounded_retry_after(u.retry_after_seconds)
+                if retry_after is not None:
                     # The provider named the time; it wins over our own backoff, and
                     # manual queue requests cannot bypass it.
-                    delay = max(1.0, u.retry_after_seconds)
+                    delay = max(1.0, retry_after)
                     st.retry_not_before = finished + delay
                 else:
                     # Without a Retry-After header, still honor ordinary backoff

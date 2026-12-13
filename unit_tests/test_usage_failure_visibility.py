@@ -124,6 +124,35 @@ async def test_rejected_token_with_remaining_lifetime_is_refreshed_once_and_retr
     assert state["refreshed"] == 1 and u.windows[0].percent == 3
 
 
+def test_retry_after_header_is_always_a_finite_bounded_number():
+    cap = usage.MAX_RETRY_AFTER_SECONDS
+    assert cap == 6 * 3600
+    assert usage._retry_after_seconds("120") == 120
+    # 400자리 숫자는 float() 에서 OverflowError 없이 inf 가 된다.
+    assert usage._retry_after_seconds("9" * 400) == cap
+    assert usage._retry_after_seconds("86400") == cap
+    assert usage._retry_after_seconds("inf") is None and usage._retry_after_seconds("nan") is None
+    assert usage._retry_after_seconds("²") is None  # 유니코드 숫자
+    # 먼 미래의 HTTP-date 도 상한으로 줄인다.
+    assert usage._retry_after_seconds("Fri, 31 Dec 9999 23:59:59 GMT") == cap
+    assert usage.bounded_retry_after(float("inf")) == cap
+    assert usage.bounded_retry_after(float("nan")) is None
+    assert usage.bounded_retry_after(-5.0) == 0.0
+
+
+async def test_huge_retry_after_header_yields_a_finite_deadline_and_message(monkeypatch):
+    async def oauth(_):
+        return _oauth("ok", 3600)
+
+    monkeypatch.setattr(usage, "_claude_oauth", oauth)
+    _mock_api(monkeypatch, lambda r: httpx.Response(429, headers={"retry-after": "9" * 400}, json={"error": {"message": "slow"}}))
+
+    u = await usage._fetch_claude("/x")
+
+    assert u.retry_after_seconds == usage.MAX_RETRY_AFTER_SECONDS
+    assert "inf" not in u.error and f"{int(usage.MAX_RETRY_AFTER_SECONDS)}초" in u.error
+
+
 async def test_rate_limited_response_is_reported_verbatim(monkeypatch):
     async def oauth(_):
         return _oauth("ok", 3600)
